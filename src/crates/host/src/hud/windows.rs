@@ -2,11 +2,13 @@
 //! pixels, with Win32 button and modifier state. Geometry, hover and drag state
 //! stay in the shared owner.
 pub(super) use super::generic::{
-    global_pointer, panel_builder, place, set_drag_cursor, set_ignore_cursor, shown,
+    global_pointer, panel_builder, set_drag_cursor, set_ignore_cursor,
 };
-use super::PointerKeys;
+use super::{LogicalRect, PointerKeys, Rect};
 #[path = "windows/displays.rs"]
 mod displays;
+#[path = "windows/focus_topmost.rs"]
+mod focus_topmost;
 #[path = "windows/page.rs"]
 mod page;
 pub(super) use displays::{measure_screens, screen};
@@ -51,6 +53,33 @@ fn hwnd(window: &tauri::WebviewWindow) -> Result<windows::Win32::Foundation::HWN
     Ok(windows::Win32::Foundation::HWND(
         raw as *mut core::ffi::c_void,
     ))
+}
+
+pub(super) fn place(
+    window: &tauri::WebviewWindow,
+    frame: Rect,
+    canvas: Rect,
+    scale: f64,
+    mode: super::types::Mode,
+) -> Result<LogicalRect, String> {
+    if let Ok(target) = hwnd(window) {
+        focus_topmost::sync(target, true);
+    }
+    let placed = super::generic::place(window, frame, canvas, scale, mode)?;
+    if let Ok(target) = hwnd(window) {
+        focus_topmost::sync(target, true);
+    }
+    Ok(placed)
+}
+
+pub(super) fn shown(window: &tauri::WebviewWindow, configured_visible: bool) -> bool {
+    if !super::generic::shown(window, configured_visible) {
+        return false;
+    }
+    if let Ok(target) = hwnd(window) {
+        focus_topmost::sync(target, false);
+    }
+    true
 }
 
 /// Gives the HUD the keyboard for a text field. Windows lets a background
