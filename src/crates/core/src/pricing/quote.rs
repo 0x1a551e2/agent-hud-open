@@ -1,6 +1,6 @@
 //! A model's price as the Statistics window quotes it: from a relay, the
 //! owner, or the catalog, and which list it came from.
-use super::overrides::{listed_rates, overrides};
+use super::overrides::{listed_rates, openrouter_rates, overrides};
 use super::*;
 
 /// Where a call's price comes from, in the order it is looked for.
@@ -47,7 +47,7 @@ pub(super) fn quote(consumer: &str, region: Region) -> Option<(Origin, Quote)> {
         .map_or(consumer, |(_, model)| model);
     let bare = base.split_once("-model:").map_or(base, |(_, model)| model);
     // What the overrides say, read at once.
-    let (custom, local_kind, relay, multiplier) = overrides(|held| {
+    let (custom, local_kind, relay, multiplier, openrouter) = overrides(|held| {
         let user = &held.user;
         let custom = |name: &str| {
             user.custom.get(name).cloned().or_else(|| {
@@ -72,6 +72,7 @@ pub(super) fn quote(consumer: &str, region: Region) -> Option<(Origin, Quote)> {
             user.local_kinds.get(route).copied(),
             relay,
             user.multipliers.get(route).copied(),
+            openrouter_rates(&held.openrouter, bare),
         )
     });
     if let Some((currency, rates)) = custom {
@@ -91,16 +92,40 @@ pub(super) fn quote(consumer: &str, region: Region) -> Option<(Origin, Quote)> {
             return Some((Origin::Relay, Quote::Flat(currency, rates)));
         }
         if let Some(times) = multiplier {
-            return Some((
-                Origin::Multiplier,
-                Quote::Listed(listing(base, region)?, times),
-            ));
+            if let Some(found) = listing(base, region) {
+                return Some((Origin::Multiplier, Quote::Listed(found, times)));
+            }
+            return openrouter.map(|rates| {
+                (
+                    Origin::Multiplier,
+                    Quote::Flat(
+                        Region::International.currency().into(),
+                        rates.map(|rate| scaled(rate, times)),
+                    ),
+                )
+            });
+        }
+        if matches!(route, "openrouter" | "openrouter.ai") {
+            return openrouter.map(|rates| {
+                (
+                    Origin::Relay,
+                    Quote::Flat(Region::International.currency().into(), rates),
+                )
+            });
         }
     }
-    Some((
-        Origin::Catalog,
-        Quote::Listed(listing(consumer, region)?, 1.0),
-    ))
+    if let Some(found) = listing(consumer, region) {
+        return Some((Origin::Catalog, Quote::Listed(found, 1.0)));
+    }
+    if route.is_none() || route.is_some_and(|r| catalog().vendor_services.contains_key(r)) {
+        return openrouter.map(|rates| {
+            (
+                Origin::Catalog,
+                Quote::Flat(Region::International.currency().into(), rates),
+            )
+        });
+    }
+    None
 }
 
 /// `amount` times the owner's multiplier.

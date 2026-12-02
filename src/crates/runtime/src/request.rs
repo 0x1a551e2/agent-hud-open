@@ -149,6 +149,7 @@ impl Runtime {
                 accounts.refresh();
             }
             self.core.set_account_projection(accounts.projection());
+            self.core.set_openrouter_prices(accounts.openrouter_prices());
         }
         // Discovery checks installation/configuration only at startup or an explicit
         // refresh. Routine snapshot polls do not repeatedly inspect PATH or credentials.

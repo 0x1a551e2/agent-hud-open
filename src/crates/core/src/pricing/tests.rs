@@ -420,3 +420,45 @@ fn ids_no_vendor_prices_and_gateway_routes_stay_unpriced() {
     assert!(model_for("opencode-model:gemini-4-argon#google").is_some());
     assert!(model_for("opencode-model:gemini-4-argon#google-vertex").is_none());
 }
+#[test]
+fn openrouter_prices_fill_models_missing_from_catalog() {
+    let mut fetched = HashMap::new();
+    fetched.insert(
+        "google/gemini-4-neon".into(),
+        [3_000_000, 15_000_000, 150_000, 3_000_000],
+    );
+    fetched.insert(
+        "google/gemini-4-hydrogen".into(),
+        [1_500_000, 7_500_000, 75_000, 1_500_000],
+    );
+    fetched.insert(
+        "anthropic/claude-opus-4.6".into(),
+        [5_000_000, 25_000_000, 500_000, 6_250_000],
+    );
+    assert!(set_openrouter_prices(fetched));
+    let tokens = PriceTokens {
+        tokens_in: 1_000_000,
+        tokens_out: 1_000_000,
+        cache_read: 1_000_000,
+        cache_write: 0,
+        reasoning: 0,
+    };
+    assert_eq!(
+        cost("antigravity", "gemini-4-neon", &tokens),
+        Some(18_150_000_000_000)
+    );
+    assert_eq!(
+        cost("antigravity", "gemini-4-hydrogen-tiered-high", &tokens),
+        Some(9_075_000_000_000)
+    );
+    assert_eq!(
+        cost("antigravity", "claude-opus-4-6-thinking", &tokens),
+        Some(30_500_000_000_000)
+    );
+    // Gateways without a list still stay unpriced.
+    assert_eq!(
+        cost("opencode", "gemini-4-neon#google-vertex", &tokens),
+        None
+    );
+    set_openrouter_prices(HashMap::new());
+}

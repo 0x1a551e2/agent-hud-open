@@ -28,6 +28,7 @@ mod engine;
 mod homes;
 mod host;
 pub(crate) mod http;
+mod openrouter_prices;
 mod projection;
 mod restart_copy;
 mod schedule;
@@ -120,6 +121,7 @@ pub struct AccountService {
     shared: Arc<Shared>,
     context: AccountContext,
     gate: CollectionGate,
+    openrouter_prices: Arc<Mutex<openrouter_prices::PriceMap>>,
 }
 
 impl AccountService {
@@ -129,7 +131,23 @@ impl AccountService {
         enabled: HashSet<String>,
         gate: CollectionGate,
     ) -> Result<Self, String> {
-        Self::with_readers(home, data_dir, enabled, gate, agents::ACCOUNTS)
+        let service =
+            Self::with_readers(home, data_dir.clone(), enabled, gate, agents::ACCOUNTS)?;
+        let cached = openrouter_prices::load(&data_dir);
+        if !cached.is_empty() {
+            *service
+                .openrouter_prices
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = cached;
+        }
+        openrouter_prices::spawn(
+            service.context.http.clone(),
+            data_dir,
+            Arc::clone(&service.openrouter_prices),
+            Arc::clone(&service.shared),
+            Arc::clone(&service.context.cancelled),
+        );
+        Ok(service)
     }
     fn with_readers(
         home: PathBuf,
@@ -207,7 +225,14 @@ impl AccountService {
             shared,
             context,
             gate,
+            openrouter_prices: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+    pub fn openrouter_prices(&self) -> HashMap<String, [i128; 4]> {
+        self.openrouter_prices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
     pub fn set_waker(&self, waker: Waker) {
         self.shared

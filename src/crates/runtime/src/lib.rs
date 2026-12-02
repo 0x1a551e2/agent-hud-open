@@ -102,7 +102,10 @@ impl Runtime {
         let gate = CollectionGate::default();
         let accounts = if read_accounts {
             match platform.account_service(data_dir, Arc::clone(&gate)) {
-                Ok(accounts) => Some(accounts),
+                Ok(accounts) => {
+                    core.set_openrouter_prices(accounts.openrouter_prices());
+                    Some(accounts)
+                }
                 Err(error) => {
                     let mut projection = AccountProjection::default();
                     for id in ["claude", "codex", "cursor", "deepseek", "antigravity"] {

@@ -74,6 +74,54 @@ pub(crate) fn set_route_prices(prices: HashMap<String, RoutePrices>) -> bool {
     })
 }
 
+/// Replaces the OpenRouter fallback catalog prices (per token in pico USD:
+/// input, output, cache read, cache write); true when they changed.
+pub(crate) fn set_openrouter_prices(prices: HashMap<String, [i128; 4]>) -> bool {
+    overrides(|held| {
+        let changed = held.openrouter != prices;
+        held.openrouter = prices;
+        changed
+    })
+}
+
+const VARIANT_SUFFIXES: [&str; 9] = [
+    "-tiered-xhigh",
+    "-tiered-high",
+    "-tiered-medium",
+    "-tiered-low",
+    "-thinking",
+    "-xhigh",
+    "-high",
+    "-medium",
+    "-low",
+];
+
+/// Looks up `model` in the fetched OpenRouter price list: exact/normalized/loose
+/// match first, then stripping effort/tier/thinking suffixes (such as
+/// `gemini-4-hydrogen-tiered-high` or `claude-opus-4-6-thinking`), then an
+/// unambiguous `-preview` listing.
+pub(super) fn openrouter_rates(
+    models: &HashMap<String, [i128; 4]>,
+    model: &str,
+) -> Option<[i128; 4]> {
+    if models.is_empty() {
+        return None;
+    }
+    if let Some(rates) = listed_rates(models, model) {
+        return Some(*rates);
+    }
+    let normalized = normalized_model_name(model)?;
+    let base = VARIANT_SUFFIXES
+        .iter()
+        .find_map(|suffix| normalized.strip_suffix(suffix))
+        .filter(|base| !base.is_empty());
+    if let Some(rates) = base.and_then(|base| listed_rates(models, base)) {
+        return Some(*rates);
+    }
+    let preview = format!("{}-preview", base.unwrap_or(&normalized));
+    listed_rates(models, &preview).copied()
+}
+
 /// What a relay's list `models` says for `model`: by its exact name, else by
 /// the same name without a date, else loosely, without a `vendor/` prefix and
 /// with dots read as dashes (`anthropic/claude-sonnet-4.5` is

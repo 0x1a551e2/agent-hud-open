@@ -133,6 +133,19 @@ impl crate::AgentHudCore {
             self.accounts = accounts;
         }
     }
+
+    pub fn set_openrouter_prices(&mut self, prices: HashMap<String, [i128; 4]>) {
+        if pricing::set_openrouter_prices(prices) {
+            for head in self.logs.values_mut() {
+                if head.unpriced_tokens.unwrap_or(0) > 0 {
+                    head.list_cost_priced = false;
+                }
+            }
+            self.meters.view = None;
+            self.statistics.revision = self.statistics.revision.wrapping_add(1);
+            self.render.accounts = self.render.accounts.wrapping_add(1);
+        }
+    }
 }
 
 /// The relays' price lists the relay reader brought (`services` rows of
