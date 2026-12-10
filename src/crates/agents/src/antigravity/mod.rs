@@ -1,5 +1,8 @@
 //! Antigravity.
 pub mod account;
+pub mod acp;
+pub mod brand;
+mod buckets;
 mod cli;
 mod hooks;
 mod merge;
@@ -7,10 +10,13 @@ pub mod permissions;
 pub mod plans;
 pub mod process;
 pub mod proto;
+mod quota_ways;
 mod quotas;
 mod reducer;
+pub mod routes;
 pub mod statusline;
 pub mod transcript;
+mod usage;
 
 use crate::Discovery;
 use crate::{Agent, Carries, Channel, PerOs, Support};
@@ -41,7 +47,7 @@ pub static ACCOUNT_SERVICE: Channel = Channel {
     },
 };
 
-static SOURCES: [Source; 5] = [
+static SOURCES: [Source; 7] = [
     Source {
         reads_as: "antigravity",
         location: Location::home(&["GEMINI_CLI_HOME"], &[".gemini"], "antigravity-cli"),
@@ -52,6 +58,20 @@ static SOURCES: [Source; 5] = [
             &["GEMINI_CLI_HOME"],
             &[".gemini"],
             "antigravity-cli/conversations",
+        ),
+    },
+    // The folder Agent HUD gives the command line's ACP server
+    // (`acp::OWN_FOLDER`), which holds the sessions it starts there.
+    Source {
+        reads_as: "antigravity",
+        location: Location::home(&["GEMINI_CLI_HOME"], &[".gemini"], "antigravity-agent-hud"),
+    },
+    Source {
+        reads_as: "antigravity",
+        location: Location::home(
+            &["GEMINI_CLI_HOME"],
+            &[".gemini"],
+            "antigravity-agent-hud/conversations",
         ),
     },
     Source {
@@ -98,6 +118,16 @@ static DISCOVERY: Discovery = Discovery {
         Location::home(
             &["GEMINI_CLI_HOME"],
             &[".gemini"],
+            "antigravity-agent-hud/conversations",
+        ),
+        Location::home(
+            &["GEMINI_CLI_HOME"],
+            &[".gemini"],
+            "antigravity-agent-hud/brain",
+        ),
+        Location::home(
+            &["GEMINI_CLI_HOME"],
+            &[".gemini"],
             "antigravity-ide/conversations",
         ),
         Location::home(&["GEMINI_CLI_HOME"], &[".gemini"], "antigravity-ide/brain"),
@@ -129,7 +159,7 @@ pub static AGENT: Agent = Agent {
     channel: Some(&LOCAL_SERVICE),
     program: Some(process::PROGRAM),
     replies: None,
-    acp: None,
+    acp: Some(&acp::ACP),
     turns: Some(&transcript::TURNS),
     items: Some(&transcript::ITEMS),
     sources: crate::everywhere(&SOURCES),
@@ -140,6 +170,19 @@ pub static AGENT: Agent = Agent {
 mod tests {
     use super::*;
     use crate::Os;
+
+    /// Agent HUD reads the sessions it starts over ACP where the server is
+    /// told to keep them.
+    #[test]
+    fn the_acp_servers_own_folder_is_read() {
+        let read = |path: &str| SOURCES.iter().any(|source| source.location.path == path);
+        assert!(read(acp::OWN_FOLDER));
+        assert!(read(&format!("{}/conversations", acp::OWN_FOLDER)));
+        let sessions = DISCOVERY.sessions.iter().map(|location| location.path);
+        assert!(sessions
+            .into_iter()
+            .any(|path| path == format!("{}/brain", acp::OWN_FOLDER)));
+    }
 
     #[test]
     fn local_service_runs_on_all_supported_desktop_oses() {

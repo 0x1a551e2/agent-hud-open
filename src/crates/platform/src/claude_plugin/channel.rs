@@ -1,6 +1,6 @@
 use super::{
-    file_age, identity, millis, valid_name, write_json, write_private, PromptState, Refusal,
-    CHECK_IN_LIFETIME, CLAIM_LIFETIME, PROMPT_LIFETIME, SCRIPT,
+    identity, millis, valid_name, write_json, write_private, PromptState, Refusal,
+    CHECK_IN_LIFETIME, PROMPT_LIFETIME, SCRIPT,
 };
 use agent_hud_agents::access::By;
 use serde_json::{json, Value};
@@ -8,7 +8,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 /// The folder the plugin and the app share.
@@ -93,7 +93,7 @@ impl ClaudeChannel {
             ),
             (
                 ".claude-plugin/plugin.json",
-                json!({"name":"agent-hud","version":"1.1.0","description":"Delivers user-authorized Agent HUD input to this existing session.","author":{"name":"Agent HUD"}}).to_string(),
+                json!({"name":"agent-hud","version":super::PLUGIN_VERSION,"description":"Delivers user-authorized Agent HUD input to this existing session.","author":{"name":"Agent HUD"}}).to_string(),
             ),
             ("hooks/hooks.json", json!({"modules":["./register.ts"]}).to_string()),
             ("hooks/register.ts", SCRIPT.replace("__AGENT_HUD_CHANNEL_JSON__", &channel)),
@@ -264,45 +264,6 @@ impl ClaudeChannel {
         }
     }
 
-    /// Removes check-ins older than a day, and words taken a minute ago or
-    /// older than an hour. Words a sender claimed and has not handed over or
-    /// given back yet stay for `CLAIM_LIFETIME`.
-    pub fn sweep(&self, now: SystemTime) {
-        if let Ok(files) = fs::read_dir(self.directory.join("sessions")) {
-            for entry in files.flatten() {
-                let path = entry.path();
-                if file_age(&path, now) > Duration::from_secs(86_400) {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
-        if let Ok(folders) = fs::read_dir(self.directory.join("prompts")) {
-            for folder in folders.flatten() {
-                if let Ok(files) = fs::read_dir(folder.path()) {
-                    for entry in files.flatten() {
-                        let path = entry.path();
-                        let age = file_age(&path, now);
-                        let value = fs::read(&path)
-                            .ok()
-                            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                            .unwrap_or_default();
-                        let taken = value.get("takenAt").is_some();
-                        let claimed = value["claimed"] == true && value.get("startedAt").is_none();
-                        let kept = if claimed {
-                            CLAIM_LIFETIME
-                        } else {
-                            Duration::from_secs(60)
-                        };
-                        if age > PROMPT_LIFETIME || (taken && age > kept) {
-                            let _ = fs::remove_file(path);
-                        }
-                    }
-                }
-                let _ = fs::remove_dir(folder.path());
-            }
-        }
-    }
-
     pub(crate) fn prompt(&self, session: &str, id: &str) -> Result<PathBuf, Refusal> {
         if !valid_name(session) || !valid_name(id) {
             return Err(Refusal::InvalidInput("identity".into()));
@@ -314,7 +275,7 @@ impl ClaudeChannel {
             .join(format!("{id}.json")))
     }
 
-    pub(super) fn cancel_path(&self, session: &str, id: &str) -> Result<PathBuf, Refusal> {
+    pub(crate) fn cancel_path(&self, session: &str, id: &str) -> Result<PathBuf, Refusal> {
         Ok(self.prompt(session, id)?.with_extension("cancel"))
     }
 }

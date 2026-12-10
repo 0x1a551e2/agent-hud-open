@@ -1,8 +1,9 @@
 //! Prices from outside the catalog: the routes a call can take, the relays'
 //! own lists, and what the owner set.
 use super::*;
+use std::sync::Arc;
 #[cfg(not(test))]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{PoisonError, RwLock};
 
 /// Whether a route reaches a model server on this computer or its network
 /// (a local model, `Ollama` and the like), whose calls are free: no list
@@ -46,42 +47,107 @@ pub struct RoutePrices {
 
 /// The overrides, shared by the whole engine.
 #[cfg(not(test))]
-pub(super) fn overrides<R>(read: impl FnOnce(&mut Overrides) -> R) -> R {
-    static STATE: OnceLock<Mutex<Overrides>> = OnceLock::new();
-    let mut state = STATE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    read(&mut state)
+fn lock() -> &'static RwLock<Overrides> {
+    static STATE: OnceLock<RwLock<Overrides>> = OnceLock::new();
+    STATE.get_or_init(Default::default)
+}
+
+#[cfg(not(test))]
+pub(super) fn read_overrides<R>(read: impl FnOnce(&Overrides) -> R) -> R {
+    let state = lock().read().unwrap_or_else(PoisonError::into_inner);
+    read(&state)
+}
+
+#[cfg(not(test))]
+fn write_overrides<R>(write: impl FnOnce(&mut Overrides) -> R) -> R {
+    let mut state = lock().write().unwrap_or_else(PoisonError::into_inner);
+    write(&mut state)
 }
 
 /// The overrides of one test, so tests running side by side keep their own.
 #[cfg(test)]
-pub(super) fn overrides<R>(read: impl FnOnce(&mut Overrides) -> R) -> R {
-    thread_local! {
-        static STATE: std::cell::RefCell<Overrides> = Default::default();
+thread_local! {
+    static TEST_STATE: std::cell::RefCell<Overrides> = Default::default();
+}
+
+#[cfg(test)]
+pub(super) fn read_overrides<R>(read: impl FnOnce(&Overrides) -> R) -> R {
+    TEST_STATE.with(|state| read(&state.borrow()))
+}
+
+#[cfg(test)]
+fn write_overrides<R>(write: impl FnOnce(&mut Overrides) -> R) -> R {
+    TEST_STATE.with(|state| write(&mut state.borrow_mut()))
+}
+
+/// Pre-indexed OpenRouter fallback price table so hot-path lookups stay O(1)
+/// instead of scanning hundreds of catalog entries per usage bucket.
+#[derive(Default)]
+pub(super) struct OpenRouterIndex {
+    raw: Arc<HashMap<String, [i128; 4]>>,
+    normalized: HashMap<String, [i128; 4]>,
+    loose: HashMap<String, Option<[i128; 4]>>,
+}
+
+impl OpenRouterIndex {
+    fn new(raw: Arc<HashMap<String, [i128; 4]>>) -> Self {
+        let mut normalized = HashMap::with_capacity(raw.len());
+        let mut loose: HashMap<String, Option<[i128; 4]>> = HashMap::with_capacity(raw.len());
+        for (listed, &rates) in raw.iter() {
+            let Some(norm) = normalized_model_name(listed) else {
+                continue;
+            };
+            let loose_key = loose_model_name(&norm);
+            normalized.entry(norm).or_insert(rates);
+            loose
+                .entry(loose_key)
+                .and_modify(|slot| {
+                    if *slot != Some(rates) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(rates));
+        }
+        Self {
+            raw,
+            normalized,
+            loose,
+        }
     }
-    STATE.with(|state| read(&mut state.borrow_mut()))
-}
 
-/// Replaces the relays' prices, by route (the relay's host); true when they
-/// changed.
-pub(crate) fn set_route_prices(prices: HashMap<String, RoutePrices>) -> bool {
-    overrides(|held| {
-        let changed = held.routes != prices;
-        held.routes = prices;
-        changed
-    })
-}
+    fn lookup_normalized(&self, norm: &str) -> Option<[i128; 4]> {
+        if let Some(&rates) = self.normalized.get(norm) {
+            return Some(rates);
+        }
+        let loose = loose_model_name(norm);
+        self.loose.get(&loose).copied().flatten()
+    }
 
-/// Replaces the OpenRouter fallback catalog prices (per token in pico USD:
-/// input, output, cache read, cache write); true when they changed.
-pub(crate) fn set_openrouter_prices(prices: HashMap<String, [i128; 4]>) -> bool {
-    overrides(|held| {
-        let changed = held.openrouter != prices;
-        held.openrouter = prices;
-        changed
-    })
+    /// Looks up `model` in the fetched OpenRouter price list: exact/normalized/loose
+    /// match first, then stripping effort/tier/thinking suffixes (such as
+    /// `gemini-4-hydrogen-tiered-high` or `claude-opus-4-6-thinking`), then an
+    /// unambiguous `-preview` listing.
+    pub(super) fn rates(&self, model: &str) -> Option<[i128; 4]> {
+        if self.raw.is_empty() {
+            return None;
+        }
+        if let Some(&rates) = self.raw.get(model) {
+            return Some(rates);
+        }
+        let normalized = normalized_model_name(model)?;
+        if let Some(rates) = self.lookup_normalized(&normalized) {
+            return Some(rates);
+        }
+        let base = VARIANT_SUFFIXES
+            .iter()
+            .find_map(|suffix| normalized.strip_suffix(suffix))
+            .filter(|base| !base.is_empty());
+        if let Some(rates) = base.and_then(|base| self.lookup_normalized(base)) {
+            return Some(rates);
+        }
+        let preview = format!("{}-preview", base.unwrap_or(&normalized));
+        self.lookup_normalized(&preview)
+    }
 }
 
 const VARIANT_SUFFIXES: [&str; 9] = [
@@ -96,30 +162,26 @@ const VARIANT_SUFFIXES: [&str; 9] = [
     "-low",
 ];
 
-/// Looks up `model` in the fetched OpenRouter price list: exact/normalized/loose
-/// match first, then stripping effort/tier/thinking suffixes (such as
-/// `gemini-4-hydrogen-tiered-high` or `claude-opus-4-6-thinking`), then an
-/// unambiguous `-preview` listing.
-pub(super) fn openrouter_rates(
-    models: &HashMap<String, [i128; 4]>,
-    model: &str,
-) -> Option<[i128; 4]> {
-    if models.is_empty() {
-        return None;
-    }
-    if let Some(rates) = listed_rates(models, model) {
-        return Some(*rates);
-    }
-    let normalized = normalized_model_name(model)?;
-    let base = VARIANT_SUFFIXES
-        .iter()
-        .find_map(|suffix| normalized.strip_suffix(suffix))
-        .filter(|base| !base.is_empty());
-    if let Some(rates) = base.and_then(|base| listed_rates(models, base)) {
-        return Some(*rates);
-    }
-    let preview = format!("{}-preview", base.unwrap_or(&normalized));
-    listed_rates(models, &preview).copied()
+/// Replaces the relays' prices, by route (the relay's host); true when they
+/// changed.
+pub(crate) fn set_route_prices(prices: HashMap<String, RoutePrices>) -> bool {
+    write_overrides(|held| {
+        let changed = held.routes != prices;
+        held.routes = prices;
+        changed
+    })
+}
+
+/// Replaces the OpenRouter fallback catalog prices (per token in pico USD:
+/// input, output, cache read, cache write); true when they changed.
+pub(crate) fn set_openrouter_prices(prices: Arc<HashMap<String, [i128; 4]>>) -> bool {
+    write_overrides(|held| {
+        if Arc::ptr_eq(&held.openrouter.raw, &prices) || *held.openrouter.raw == *prices {
+            return false;
+        }
+        held.openrouter = OpenRouterIndex::new(prices);
+        true
+    })
 }
 
 /// What a relay's list `models` says for `model`: by its exact name, else by
@@ -184,7 +246,7 @@ pub struct UserPrices {
 
 /// Replaces what the owner set; true when it changed.
 pub(crate) fn set_user_prices(prices: UserPrices) -> bool {
-    overrides(|held| {
+    write_overrides(|held| {
         let changed = held.user != prices;
         held.user = prices;
         changed

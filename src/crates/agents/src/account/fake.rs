@@ -11,6 +11,8 @@ use std::{
 
 #[path = "fake_engine.rs"]
 mod fake_engine;
+#[path = "fake_setup.rs"]
+mod fake_setup;
 
 pub struct FakeHost {
     pub os: Os,
@@ -67,6 +69,11 @@ pub struct FakeHost {
     pub engine_ends: bool,
     /// Quota reading levels by agent; an agent not listed reads in full.
     pub quota_levels: HashMap<String, QuotaReading>,
+    /// The way chosen for a provider's quota, by provider.
+    pub quota_sources: HashMap<String, String>,
+    /// Paces by clock; a clock not listed keeps its default.
+    pub paces: HashMap<String, super::Pace>,
+    pub occasion: Occasion,
     /// Every engine started: program, arguments, folder and environment.
     pub started: RefCell<Vec<(PathBuf, Vec<String>, String, Vec<(String, String)>)>>,
     /// Every message sent to an engine.
@@ -107,33 +114,12 @@ impl FakeHost {
             engine_start_errors: HashMap::new(),
             engine_ends: true,
             quota_levels: HashMap::new(),
+            quota_sources: HashMap::new(),
+            paces: HashMap::new(),
+            occasion: Occasion::Schedule,
             started: RefCell::new(vec![]),
             engine_sent: Rc::new(RefCell::new(vec![])),
         }
-    }
-    pub fn file(mut self, path: &str, text: &str) -> Self {
-        self.files
-            .insert(path.into(), Answer::Found(text.as_bytes().to_vec()));
-        self
-    }
-    pub fn env(mut self, name: &str, value: &str) -> Self {
-        self.env.insert(name.into(), value.into());
-        self
-    }
-    pub fn answer(mut self, url: &str, body: Result<Value, HttpFailure>) -> Self {
-        self.web.insert(url.into(), body);
-        self
-    }
-    /// `answer`, only for a request sending this `Authorization`.
-    pub fn answer_for(
-        mut self,
-        url: &str,
-        authorization: &str,
-        body: Result<Value, HttpFailure>,
-    ) -> Self {
-        self.web_for
-            .insert((url.into(), authorization.into()), body);
-        self
     }
 }
 impl Host for FakeHost {
@@ -276,8 +262,20 @@ impl Host for FakeHost {
     fn consented(&self, _setting: &str) -> bool {
         self.consent.load(Ordering::Acquire)
     }
+    fn occasion(&self) -> Occasion {
+        self.occasion
+    }
     fn quota_reading(&self, agent: &str) -> QuotaReading {
         *self.quota_levels.get(agent).unwrap_or(&QuotaReading::Full)
+    }
+    fn quota_source(&self, provider: &str) -> Option<String> {
+        self.quota_sources.get(provider).cloned()
+    }
+    fn pace(&self, clock: &str) -> super::Pace {
+        self.paces
+            .get(clock)
+            .copied()
+            .unwrap_or_else(|| super::pace::default(clock))
     }
     fn http_json(&self, request: &HttpRequest) -> Result<Value, HttpFailure> {
         let pairs = |list: &[(&str, &str)]| {

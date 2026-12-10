@@ -21,13 +21,18 @@ use std::{
 mod channel;
 mod records;
 mod replies;
+mod sweep;
+mod take_back;
 
 pub use channel::ClaudeChannel;
 pub use records::{
-    install_arguments, installed, installed_at, installed_from, marketplace_folder,
-    remove_arguments,
+    enable_arguments, enabled, install_arguments, installed, installed_at, installed_from,
+    installed_version, marketplace_folder, remove_arguments,
 };
 pub use replies::ClaudeReplies;
+pub(crate) use sweep::queued;
+pub use sweep::QUEUED_LIFETIME;
+pub use take_back::{TakenBack, SETTLE, UNTAKEN_LIFETIME};
 
 /// A session that has not checked in for this long no longer runs the plugin.
 pub const CHECK_IN_LIFETIME: Duration = Duration::from_secs(20);
@@ -39,6 +44,8 @@ pub const PROMPT_LIFETIME: Duration = Duration::from_secs(3600);
 pub const CLAIM_LIFETIME: Duration = Duration::from_secs(300);
 /// How Claude Code names the plugin once installed: plugin@marketplace.
 pub const PLUGIN_ID: &str = "agent-hud@agent-hud";
+/// The plugin's version this build writes (`.claude-plugin/plugin.json`).
+pub const PLUGIN_VERSION: &str = "1.1.0";
 const SCRIPT: &str = include_str!("register.ts");
 
 /// Why words could not be left for a session.
@@ -203,8 +210,11 @@ impl ClaudeChannel {
         if !valid_name(session) {
             return Err(Refusal::InvalidInput("identity".into()));
         }
-        let Ok(files) = fs::read_dir(self.directory().join("prompts").join(session)) else {
-            return Ok(None);
+        // No folder is an empty queue; one that cannot be read is not.
+        let files = match fs::read_dir(self.directory().join("prompts").join(session)) {
+            Ok(files) => files,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
         let mut items: Vec<(u64, String, PathBuf, Value)> = files
             .filter_map(|entry| {

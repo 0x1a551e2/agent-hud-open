@@ -30,9 +30,13 @@ pub(crate) enum Work {
     Send {
         clients: Arc<LocalClients>,
         request: SendRequest,
-        /// For a reply steered into the turn waiting for it: the same reply
-        /// queued, with its words' fingerprint, should that turn have ended.
-        fallback: Option<(SendRequest, String)>,
+        /// For a reply steered into the turn waiting for it, or a message
+        /// Agent HUD steers itself ("always"): the same words queued, with
+        /// their fingerprint, should that turn have ended.
+        fallback: Option<Box<(SendRequest, String)>>,
+        /// The sender's earlier messages these words replace, taken back
+        /// first (`replaces`).
+        replaces: Box<replaces::Replaces>,
     },
     Start {
         starts: Arc<SessionStarts>,
@@ -56,13 +60,20 @@ pub struct Pending {
     pub(crate) work: Work,
     /// The journal's record, written once the delivery says how it went.
     pub(crate) message: Message,
+    /// The sender's words, told on with the record and not kept (none for a
+    /// wake, whose message has its record already).
+    pub(crate) text: String,
     pub(crate) surface: Surface,
-    pub(crate) steer: bool,
     pub(crate) language: Language,
     /// A reply that went back to its parent's sender settles the parent.
     pub(crate) settles: Option<String>,
     /// Sender, recipient and from-left of the paper plane; none for a follow-up.
     pub(crate) plane: Option<(Party, Party, bool)>,
+    /// For an agent's own message: what it needs to wait for the person
+    /// should it not go in (`held`).
+    pub(crate) draft: Option<Draft>,
+    /// A message that waited for the person, which they send now.
+    pub(crate) again: bool,
 }
 
 /// What the client said to a delivery.
@@ -93,22 +104,21 @@ impl Pending {
                 clients,
                 request,
                 fallback,
+                replaces,
             } => {
+                replaces.withdraw(clients);
                 let receipt = send(clients, request);
                 if let Ok(receipt) = &receipt {
                     clients.delivered(receipt, &self.surface, now);
                 }
                 // The waiting turn ended before the reply reached it: nothing
-                // went in, so it is queued as any reply.
-                let missed = receipt.as_ref().is_ok_and(|receipt| {
-                    receipt.state == DeliveryState::Failed
-                        || receipt.state == DeliveryState::Refused
-                        || receipt
-                            .reason
-                            .as_deref()
-                            .is_some_and(|reason| reason.contains(delivery::NO_TURN_TO_STEER))
-                });
-                if let (true, Some((queued, fingerprint))) = (missed, fallback) {
+                // went in, so it is queued as any reply. Only a receipt that
+                // proves nothing got it counts: one whose answer was lost may
+                // have gone in, and a reply goes once.
+                let missed = receipt
+                    .as_ref()
+                    .is_ok_and(|receipt| held::proves_unsent(receipt, true));
+                if let (true, Some((queued, fingerprint))) = (missed, fallback.as_deref()) {
                     let receipt = send(clients, queued);
                     if let Ok(receipt) = &receipt {
                         clients.delivered(receipt, &self.surface, now);
@@ -153,7 +163,7 @@ impl Pending {
     }
 
     /// Where the words go: a session, or a new one of a client.
-    fn target(&self) -> (&str, &str) {
+    pub(crate) fn target(&self) -> (&str, &str) {
         (&self.message.to.client, &self.message.to.session_id)
     }
 }
@@ -203,24 +213,6 @@ impl Messaging {
         }
     }
 
-    /// Marks `pending` as under way, for calls that must wait for it.
-    pub(crate) fn fly_out(&mut self, call: Option<&str>, pending: &Pending) {
-        let (client, session) = pending.target();
-        self.flying.push((
-            call.map(str::to_owned),
-            (!session.is_empty()).then(|| (client.to_owned(), session.to_owned())),
-        ));
-    }
-
-    /// Whether a delivery into this session is under way.
-    pub(crate) fn delivering_to(&self, client: &str, session: &str) -> bool {
-        self.flying.iter().any(|(_, target)| {
-            target
-                .as_ref()
-                .is_some_and(|(c, s)| same_identity((c, s), (client, session)))
-        })
-    }
-
     /// The call's last step, under the lock again: the journal's record and
     /// the plane. A sending call's answer, as `handed` puts it.
     pub fn finish(&mut self, pending: Pending, delivered: Delivered) -> Result<Value> {
@@ -230,10 +222,13 @@ impl Messaging {
         }
         let Pending {
             mut message,
-            steer,
+            text,
             language,
             settles,
             plane,
+            draft,
+            again,
+            work,
             ..
         } = pending;
         if let Some(at) = self.flying.iter().position(|(call, target)| {
@@ -252,12 +247,12 @@ impl Messaging {
                     .ok()
                     .filter(|r| r.state == DeliveryState::Steered)
                     .and_then(|r| r.turn_id.clone());
-                send_outcome(receipt, steer, &message.to.client, language)
+                send_outcome(receipt, language)
             }
             Delivered::Queued(receipt, request_id, fingerprint) => {
                 message.request_id = request_id.clone();
                 message.fingerprint = fingerprint.clone();
-                send_outcome(receipt, false, &message.to.client, language)
+                send_outcome(receipt, language)
             }
             Delivered::Started(receipt) => match receipt {
                 Ok(receipt) => {
@@ -267,46 +262,49 @@ impl Messaging {
                         "uncertain" => "uncertain",
                         _ => "refused",
                     };
-                    (state, receipt.reason.clone())
+                    let reason = receipt.reason.as_deref();
+                    (state, reason.map(plain))
                 }
                 Err(error) => ("refused", Some(plain(error))),
             },
         };
         message.state = state.into();
-        message.reason = reason.clone();
+        message.reason = reason
+            .clone()
+            .or_else(|| self.waits_for_its_hook(&message, language));
+        message.code = outcome_code(&delivered, state);
+        // Its record and the person's are kept together, then the journal's.
+        if let (true, Some(draft)) = (again, &draft) {
+            if let Some((bubble, to, left)) = plane.filter(|_| state != "refused") {
+                (self.fly)(flight(&bubble, &to, left, false, false));
+            }
+            self.finish_try(message, draft, language);
+            return Ok(Value::Null);
+        }
+        let waits = draft
+            .filter(|_| !held::for_sender(&delivered))
+            .is_some_and(|draft| self.keep(&mut message, &draft, &text, language));
+        let state = message.state.clone();
+        let held = waits.then(|| message.id.clone());
         if state != "refused" {
             if let Some(parent) = settles.as_deref() {
-                self.settle(parent, &message.id);
+                self.journal.settle(parent, &message.id);
             }
         }
         let recipient = message.to.clone();
-        let session = (!recipient.session_id.is_empty()).then(|| recipient.session_id.clone());
-        self.journal.add(message);
+        let mut answer = receipt(&message, waits, language);
+        if let Work::Send { replaces, .. } = &work {
+            self.replace_all(replaces, &mut answer, &message.id, language);
+        }
+        self.journal.add(message, &text);
         if let Some((sender, to, from_left)) = plane {
             let to = if start { recipient } else { to };
-            (self.fly)(flight(&sender, &to, from_left, start, state == "refused"));
-        }
-        let mut answer = json!({"state": state, "reason": reason});
-        if start {
-            answer["sessionId"] = session.map_or(Value::Null, Value::from);
+            (self.fly)(Flight {
+                held,
+                ..flight(&sender, &to, from_left, start, state == "refused")
+            });
         }
         Ok(handed(answer))
-    }
-
-    /// `parent` was answered by `reply`; a reply to a follow-up answers the
-    /// message it follows up as well.
-    fn settle(&mut self, parent: &str, reply: &str) {
-        let Some(parent) = self.journal.messages_mut().find(|m| m.id == parent) else {
-            return;
-        };
-        parent.answered = true;
-        parent.replied_by.get_or_insert_with(|| reply.to_owned());
-        if let Some(followed) = parent.follows.clone() {
-            if let Some(original) = self.journal.messages_mut().find(|m| m.id == followed) {
-                original.answered = true;
-                original.replied_by.get_or_insert_with(|| reply.to_owned());
-            }
-        }
     }
 }
 

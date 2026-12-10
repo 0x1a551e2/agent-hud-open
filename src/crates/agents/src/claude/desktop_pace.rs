@@ -2,18 +2,20 @@
 //!
 //! The sign-in is another app's, kept for that app's own use, so Agent HUD
 //! asks with it less often than with Claude Code's (owner, 2026-11-22: it
-//! must never look like abuse to Claude's service): every five minutes, give
-//! or take half a minute drawn anew each time, whatever the pace the engine
-//! reads Claude at. Between two askings the last answer stands, as old as
-//! it is. It is kept in Agent HUD's own folder, so a restart does not ask
-//! sooner. A token the service refused is never sent again.
-use crate::account::{Host, Reading, Unread};
+//! must never look like abuse to Claude's service): by default every five
+//! minutes at the least. While it is the way Claude is read, Claude's
+//! schedule follows its step and spread (`pace::clock_of_reading`), and an
+//! asking waits a whole step after the last. The person may choose another
+//! step for it (`pace::CLAUDE_DESKTOP`), or only on Refresh. Between
+//! two askings the last answer stands, as old as it is. It is kept in Agent
+//! HUD's own folder, so a restart does not ask sooner. A token the service
+//! refused is never sent again.
+use crate::account::{pace, Host, Occasion, Pace, Reading, Unread};
 use serde_json::{json, Value};
 
-/// The time between two askings with the desktop app's sign-in, and how far
-/// each one is moved either way.
-pub(super) const EVERY_MS: i64 = 5 * 60_000;
-const SPREAD_MS: i64 = 30_000;
+/// The least time between two askings the person asked for, where it reads
+/// only on Refresh.
+const ASKED_SPACING_MS: i64 = 60_000;
 const FILE: &str = "claude-desktop-reading.json";
 
 /// What the last asking for the same desktop account left.
@@ -24,8 +26,8 @@ pub(super) struct Last {
     pub(super) label: Option<String>,
 }
 
-/// `ask`'s answer for the desktop account `user`, asked once in about
-/// `EVERY_MS`; the kept answer otherwise, its windows dated when they were
+/// `ask`'s answer for the desktop account `user`, asked once a step of its
+/// pace; the kept answer otherwise, its windows dated when they were
 /// read. Another account signed in to the desktop app is asked at once.
 pub(super) fn paced(
     host: &dyn Host,
@@ -39,7 +41,8 @@ pub(super) fn paced(
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(|memo| memo["user"].as_str() == user)
         .unwrap_or(Value::Null);
-    if let Some(kept) = kept(&memo, now) {
+    let pace = host.pace(pace::CLAUDE_DESKTOP);
+    if let Some(kept) = kept(&memo, now, pace, host.occasion() == Occasion::Asked) {
         return Some(kept);
     }
     let before = memo["refused"].as_str().map(str::to_owned);
@@ -48,10 +51,7 @@ pub(super) fn paced(
         label: memo["read"]["account"]["label"].as_str().map(str::to_owned),
     };
     let result = ask(&mut last);
-    // Anywhere in the spread, by the clock's own fraction of a second.
-    let moved = i64::from(chrono::Utc::now().timestamp_subsec_nanos()) % (2 * SPREAD_MS + 1);
-    let due = now + EVERY_MS - SPREAD_MS + moved;
-    let mut next = json!({"at": now, "due": due, "user": user, "refused": last.refused});
+    let mut next = json!({"at": now, "user": user, "refused": last.refused});
     match &result {
         Some(Ok(reading)) => {
             next["read"] = json!({"quotas": reading.quotas, "account": reading.account});
@@ -69,11 +69,20 @@ pub(super) fn paced(
     result
 }
 
-/// The answer `memo` keeps, until the next asking is due. A failed asking
-/// waits as long as one that read.
-fn kept(memo: &Value, now: i64) -> Option<Result<Reading, Unread>> {
+/// The answer `memo` keeps, until the next asking is due at `pace`: a
+/// step after the last, less a tenth. A failed asking waits as long as one that
+/// read. Read only on Refresh, it is kept until the person `asked`, and
+/// a minute at the least.
+fn kept(memo: &Value, now: i64, pace: Pace, asked: bool) -> Option<Result<Reading, Unread>> {
     let at = memo["at"].as_i64()?;
-    if !(at..memo["due"].as_i64()?).contains(&now) {
+    let due = match pace.interval() {
+        // A tenth short of it, as the reading that asks started a moment
+        // before it asked last time.
+        Some(every) => at + (every * 9 / 10).as_millis() as i64,
+        None if asked => at + ASKED_SPACING_MS,
+        None => i64::MAX,
+    };
+    if !(at..due).contains(&now) {
         return None;
     }
     if let Some(reason) = memo["failed"]["reason"].as_str() {

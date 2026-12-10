@@ -15,6 +15,9 @@ pub struct AccountProjection {
     /// Which clients reach which vendors' plans and APIs, and on which
     /// platform (`{client, provider, product, accountId, region}`).
     pub services: Vec<Value>,
+    /// The providers the person asked to read again (`refresh`) that are not
+    /// read yet: the panel's refresh turns until none is left.
+    pub asking: Vec<String>,
 }
 
 impl crate::AgentHudCore {
@@ -134,7 +137,7 @@ impl crate::AgentHudCore {
         }
     }
 
-    pub fn set_openrouter_prices(&mut self, prices: HashMap<String, [i128; 4]>) {
+    pub fn set_openrouter_prices(&mut self, prices: std::sync::Arc<HashMap<String, [i128; 4]>>) {
         if pricing::set_openrouter_prices(prices) {
             for head in self.logs.values_mut() {
                 if head.unpriced_tokens.unwrap_or(0) > 0 {

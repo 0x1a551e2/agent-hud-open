@@ -11,7 +11,8 @@ import { stripMetrics } from "@agent-hud/hud/geometry";
 import {
   vendorKey,
   configuredVendors,
-  quotaAccountKey,
+  accountRow,
+  drawnConfig,
 } from "@agent-hud/hud/model";
 import { getScreenHUDConfig } from "./lib/hud-config-store";
 import {
@@ -57,14 +58,8 @@ export function pictureSnapshot(
     approvals: [],
     requestDeliveries: [],
     quotas: snapshot.quotas
-      .filter(
-        (q) =>
-          !(blocks[q.vendor]?.hiddenAccounts ?? []).includes(
-            quotaAccountKey(q),
-          ) &&
-          (!blocks[q.vendor]?.accounts?.length ||
-            blocks[q.vendor].accounts!.includes(quotaAccountKey(q))),
-      )
+      // By the panel's own rule, a merged row's accounts included.
+      .flatMap((q) => accountRow(q, blocks[q.vendor]) ?? [])
       .map((q) => ({ ...q, account: q.account ? mask(q.account) : q.account })),
     accounts: snapshot.accounts?.map((a) => ({
       ...a,
@@ -119,8 +114,11 @@ export default function HUDPicture() {
       monitorIndex: 0,
       hasNotch: false,
     };
+  // As the screen draws it: a Simple dock resting in the notch is the notch.
   const config = job
-    ? getScreenHUDConfig(presentationStore(job.presentation), screen)
+    ? drawnConfig(
+        getScreenHUDConfig(presentationStore(job.presentation), screen),
+      )
     : null;
   const filtered = job && config ? pictureSnapshot(job.snapshot, config) : null;
   const target = job?.params.show ?? "panel";
@@ -129,6 +127,9 @@ export default function HUDPicture() {
     if (target === "hud") {
       config.edge = "top";
       config.offset = 0.5;
+      // Centred for the picture, a Simple dock stays the dock: it would
+      // otherwise rest in a notched screen's notch.
+      if (config.mode === "simple") config.hasNotch = false;
     } else if (config.panelLayout.blocks) {
       config.panelLayout = {
         ...config.panelLayout,

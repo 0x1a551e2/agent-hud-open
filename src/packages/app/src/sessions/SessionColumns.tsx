@@ -4,7 +4,8 @@ import type { Theme } from "./SessionTheme";
 
 /**
  * The Sessions page's columns side by side, each scrolling on its own under
- * the toolbar; or, in one column, the one shown, scrolling with the window.
+ * the toolbar; or, in one column, the one shown, scrolling inside the page's
+ * own container.
  */
 export function SessionColumns({
   sectionRef,
@@ -40,30 +41,41 @@ export function SessionColumns({
       ? {
           ...scrolls,
           paddingRight: 16,
-          paddingBottom: 24,
+          paddingBottom: 14,
           borderRight: divider,
         }
       : {
           ...scrolls,
           // The page's own side stands left of the first column.
-          padding: index === 0 ? "4px 22px 24px 0" : "4px 22px 24px",
+          padding: index === 0 ? "4px 14px 14px 0" : "4px 14px 14px",
           borderLeft: name === "pick" ? divider : undefined,
         };
   return (
     <section
       ref={sectionRef}
       className="session-statistics-native"
+      tabIndex={split ? undefined : -1}
       style={
         split
           ? {
               ...style,
-              padding: "0 0 0 22px",
+              padding: "0 0 0 14px",
               display: "grid",
               gridTemplateColumns: tracks,
-              height: "calc(100vh - 44px)",
+              flex: 1,
+              minHeight: 0,
+              height: "100%",
               overflow: "hidden",
             }
-          : style
+          : {
+              ...style,
+              padding: "0 14px 14px",
+              flex: 1,
+              minHeight: 0,
+              height: "100%",
+              overflowY: "auto",
+              overflowX: "hidden",
+            }
       }
       aria-label={label}
     >
@@ -72,6 +84,7 @@ export function SessionColumns({
             <div
               key={name === "pick" ? `pick:${pickKey}` : name}
               className={`session-statistics-${name === "session" ? "detail" : name}-column`}
+              tabIndex={-1}
               style={column(name, index)}
             >
               {columns[name]}

@@ -65,7 +65,7 @@ const hud = z
     mode: z.enum(["notch", "simple"]).optional(),
     edge: z.enum(["top", "right", "bottom", "left"]).optional(),
     position: z.number().min(0).max(1).optional(),
-    simpleSize: z.number().min(20).max(60).optional(),
+    simpleSize: z.number().min(12).max(60).optional(),
     simpleGap: z.number().min(0.1).max(0.6).optional(),
     ringWidth: z.number().min(1).max(4).optional(),
     simpleStyle: z.enum(["rings", "segments", "bars", "numbers"]).optional(),
@@ -73,6 +73,9 @@ const hud = z
     separateAgents: z.boolean().optional(),
     appearance: z.enum(["dark", "light", "system"]).optional(),
     transparency: z.number().min(0).max(1).optional(),
+    dockTransparency: z.number().min(0).max(1).optional(),
+    clearGlass: z.boolean().optional(),
+    mergeBubbles: z.boolean().optional(),
     glow: z
       .object({
         style: z

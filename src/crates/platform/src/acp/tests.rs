@@ -48,6 +48,10 @@ fn kimi() -> AgentCommand {
             words: vec!["changed".into()],
         },
         in_use: ErrorMark::default(),
+        oldest: None,
+        grace_ms: None,
+        lock: None,
+        v1: false,
     }
 }
 
@@ -92,13 +96,19 @@ fn the_helper_starts_with_the_first_order_and_tells_where_its_turns_run() {
     let (acp, person) = drive(&fake);
     assert!(!acp.running("kimi", "session_1"));
     assert!(fake.log().is_empty());
-    assert_eq!(acp.start(&kimi(), &folder(), "one"), Ok("session_1".into()));
+    assert_eq!(
+        acp.start(&kimi(), &folder(), "one", &[]),
+        Ok("session_1".into())
+    );
     // Known from the events before the reply: nothing more is asked.
     assert!(acp.running("kimi", "session_1"));
     assert!(!acp.running("codex", "session_1"));
     *person.answer.lock().unwrap() = Some(Some("allow_once".into()));
     until("the turn's end", || !acp.running("kimi", "session_1"));
-    assert_eq!(acp.send(&kimi(), "session_1", &folder(), "two"), Ok(()));
+    assert_eq!(
+        acp.send(&kimi(), "session_1", &folder(), "two", &[]),
+        Ok(())
+    );
     let begins = [
         "launch",
         "hello 120000",
@@ -122,7 +132,7 @@ fn a_question_goes_to_the_person_and_their_answer_to_the_helper() {
         });
         let (acp, person) = drive(&fake);
         *person.answer.lock().unwrap() = Some(answer);
-        acp.start(&kimi(), &folder(), "list files").unwrap();
+        acp.start(&kimi(), &folder(), "list files", &[]).unwrap();
         until("the answer", || fake.count(heard) == 1);
         let asked = person.asked.lock().unwrap().clone();
         assert_eq!(asked.len(), 1);
@@ -139,12 +149,28 @@ fn an_agents_refusal_keeps_its_kind_and_words() {
         ..Offers::default()
     });
     let (acp, _) = drive(&fake);
-    let refused = acp.send(&kimi(), "session_old", &folder(), "hi");
+    let refused = acp.send(&kimi(), "session_old", &folder(), "hi", &[]);
     let Err(AcpError::InUse(words)) = refused else {
         panic!("{refused:?}");
     };
     assert!(words.contains("another Kimi Code CLI instance"), "{words}");
     assert!(!acp.running("kimi", "session_old"));
+    acp.stop();
+}
+
+/// A turn stopped while it waits on a question takes the question with it,
+/// though the agent never says that it withdrew it.
+#[test]
+fn a_stopped_turn_withdraws_the_question_it_waited_on() {
+    let fake = Fake::new(Offers {
+        ask: true,
+        ..Offers::default()
+    });
+    let (acp, person) = drive(&fake);
+    acp.start(&kimi(), &folder(), "one", &[]).unwrap();
+    until("the question", || person.asked.lock().unwrap().len() == 1);
+    assert!(acp.cancel("kimi", "session_1"));
+    until("the withdrawal", || *person.withdrawn.lock().unwrap() == 1);
     acp.stop();
 }
 
@@ -155,25 +181,28 @@ fn a_helper_that_dies_leaves_its_orders_uncertain_and_starts_once_more() {
         ..Offers::default()
     });
     let (acp, person) = drive(&fake);
-    acp.start(&kimi(), &folder(), "one").unwrap();
+    acp.start(&kimi(), &folder(), "one", &[]).unwrap();
     until("the question", || person.asked.lock().unwrap().len() == 1);
     fake.die_at_the_next_order();
-    let unknown = acp.send(&kimi(), "session_old", &folder(), "hi");
+    let unknown = acp.send(&kimi(), "session_old", &folder(), "hi", &[]);
     assert!(uncertain(&unknown), "{unknown:?}");
     // Its turn is over with it, and nobody waits for an answer any more.
     assert!(!acp.running("kimi", "session_1"));
     until("the withdrawal", || *person.withdrawn.lock().unwrap() == 1);
     assert_eq!(acp.off(), None);
 
-    assert_eq!(acp.start(&kimi(), &folder(), "two"), Ok("session_1".into()));
+    assert_eq!(
+        acp.start(&kimi(), &folder(), "two", &[]),
+        Ok("session_1".into())
+    );
     assert_eq!(fake.count("launch"), 2);
     fake.die_at_the_next_order();
-    let unknown = acp.start(&kimi(), &folder(), "three");
+    let unknown = acp.start(&kimi(), &folder(), "three", &[]);
     assert!(uncertain(&unknown), "{unknown:?}");
     // Twice is enough: it says so, and no third one starts.
     let notice = acp.off().unwrap();
     assert!(notice.contains("twice"), "{notice}");
-    let off = acp.start(&kimi(), &folder(), "four");
+    let off = acp.start(&kimi(), &folder(), "four", &[]);
     assert_eq!(off, Err(AcpError::Unsupported(notice)));
     assert_eq!(fake.count("launch"), 2);
     acp.stop();
@@ -187,7 +216,7 @@ fn without_its_helper_the_route_is_off_and_says_why() {
     });
     let (acp, _) = drive(&fake);
     let notice = acp.off().unwrap();
-    let off = acp.start(&kimi(), &folder(), "hello");
+    let off = acp.start(&kimi(), &folder(), "hello", &[]);
     assert_eq!(off, Err(AcpError::Unsupported(notice)));
     assert_eq!(fake.count("launch"), 0);
     acp.stop();
@@ -200,11 +229,11 @@ fn a_helper_of_another_version_is_refused_and_not_started_again() {
         ..Offers::default()
     });
     let (acp, _) = drive(&fake);
-    let refused = acp.start(&kimi(), &folder(), "hello");
+    let refused = acp.start(&kimi(), &folder(), "hello", &[]);
     let notice = acp.off().unwrap();
     assert!(notice.contains("another version"), "{notice}");
     assert_eq!(refused, Err(AcpError::Unsupported(notice.clone())));
-    let again = acp.start(&kimi(), &folder(), "hello");
+    let again = acp.start(&kimi(), &folder(), "hello", &[]);
     assert_eq!(again, Err(AcpError::Unsupported(notice)));
     assert_eq!(fake.count("launch"), 1);
     until("the helper's end", || fake.count("gone") == 1);
@@ -217,12 +246,12 @@ fn stopping_ends_the_helper_and_no_order_starts_another() {
         ..Offers::default()
     });
     let (acp, _) = drive(&fake);
-    acp.start(&kimi(), &folder(), "hello").unwrap();
+    acp.start(&kimi(), &folder(), "hello", &[]).unwrap();
     assert!(acp.running("kimi", "session_1"));
     acp.stop();
     assert_eq!(fake.count("stop"), 1);
     assert!(!acp.running("kimi", "session_1"));
-    assert_eq!(acp.start(&kimi(), &folder(), "hello"), Err(gone()));
+    assert_eq!(acp.start(&kimi(), &folder(), "hello", &[]), Err(gone()));
     assert_eq!(fake.count("launch"), 1);
     // One never started has nothing to stop.
     drive(&fake).0.stop();
@@ -235,7 +264,7 @@ fn a_helper_that_ends_before_its_hello_read_no_order() {
         ..Offers::default()
     });
     let (acp, _) = drive(&fake);
-    let failed = acp.start(&kimi(), &folder(), "hello");
+    let failed = acp.start(&kimi(), &folder(), "hello", &[]);
     assert_eq!(failed, Err(gone()));
     acp.stop();
 }
@@ -257,15 +286,18 @@ fn an_order_that_takes_too_long_is_given_up_and_the_helper_says_if_its_words_lef
     let acp = hurried(&fake);
     fake.stall("session_old", Stall::Opening);
     let began = Instant::now();
-    let failed = acp.send(&kimi(), "session_old", &folder(), "hi");
+    let failed = acp.send(&kimi(), "session_old", &folder(), "hi", &[]);
     assert_eq!(failed, Err(AcpError::Failed("not opened in time".into())));
     fake.stall("session_old", Stall::Prompting);
-    let unknown = acp.send(&kimi(), "session_old", &folder(), "hi");
+    let unknown = acp.send(&kimi(), "session_old", &folder(), "hi", &[]);
     assert!(uncertain(&unknown), "{unknown:?}");
     assert!(began.elapsed() < Duration::from_secs(5));
     // The helper is well: the next order goes through it.
     fake.go_on("session_old");
-    assert_eq!(acp.send(&kimi(), "session_old", &folder(), "hi"), Ok(()));
+    assert_eq!(
+        acp.send(&kimi(), "session_old", &folder(), "hi", &[]),
+        Ok(())
+    );
     assert_eq!((fake.count("launch"), fake.count("give up")), (1, 2));
     acp.stop();
 }
@@ -277,15 +309,18 @@ fn a_helper_that_hangs_is_ended_and_another_starts() {
         ..Offers::default()
     });
     let acp = hurried(&fake);
-    acp.start(&kimi(), &folder(), "hello").unwrap();
+    acp.start(&kimi(), &folder(), "hello", &[]).unwrap();
     assert!(acp.running("kimi", "session_1"));
     fake.stall("session_old", Stall::Hanging);
-    let unknown = acp.send(&kimi(), "session_old", &folder(), "hi");
+    let unknown = acp.send(&kimi(), "session_old", &folder(), "hi", &[]);
     assert!(uncertain(&unknown), "{unknown:?}");
     until("the helper's end", || fake.count("gone") == 1);
     assert!(!acp.running("kimi", "session_1"));
     fake.go_on("session_old");
-    assert_eq!(acp.send(&kimi(), "session_old", &folder(), "hi"), Ok(()));
+    assert_eq!(
+        acp.send(&kimi(), "session_old", &folder(), "hi", &[]),
+        Ok(())
+    );
     assert_eq!(fake.count("launch"), 2);
     acp.stop();
 }
@@ -322,7 +357,7 @@ fn a_helper_that_reads_nothing_holds_no_order_past_its_deadline() {
     std::thread::spawn(move || {
         // More than a pipe holds.
         let text = "x".repeat(1024 * 1024);
-        let _ = done.send(acp.send(&kimi(), "session_old", &folder(), &text));
+        let _ = done.send(acp.send(&kimi(), "session_old", &folder(), &text, &[]));
     });
     let answer = answered.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(uncertain(&answer), "{answer:?}");
@@ -355,6 +390,7 @@ fn each_line_is_written_as_the_other_side_reads_it() {
             name: "Allow".into(),
             kind: ChoiceKind::Other("allow_folder".into()),
         }],
+        call: Some("call_1".into()),
     };
     let in_use = Outcome::Error(AcpError::InUse("open".into()));
     let hello = Order::Hello {
@@ -366,6 +402,7 @@ fn each_line_is_written_as_the_other_side_reads_it() {
         command: kimi(),
         folder: "project".into(),
         text: "hi".into(),
+        options: Vec::new(),
     };
     for (order, line) in [
         (hello, json!({"type":"hello","protocol":1,"graceMs":120000})),
@@ -400,7 +437,7 @@ fn each_line_is_written_as_the_other_side_reads_it() {
         ),
         (
             Event::Ask { ask: 3, question },
-            json!({"type":"ask","ask":3,"client":"kimi","session":"session_1","title":"Run ls","kind":null,"input":{"command":"ls"},"options":[{"id":"a","name":"Allow","kind":"allow_folder"}]}),
+            json!({"type":"ask","ask":3,"client":"kimi","session":"session_1","title":"Run ls","kind":null,"input":{"command":"ls"},"options":[{"id":"a","name":"Allow","kind":"allow_folder"}],"call":"call_1"}),
         ),
         (
             Event::Withdrawn { ask: 3 },

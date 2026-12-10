@@ -14,15 +14,10 @@ use agent_hud_core::naming::surfaces::{Category, Surface, AGENT_HUD};
 
 mod start;
 
-/// The clients the clipboard window sends to.
-pub const USER_CLIENTS: [&str; 6] = [
-    "claude",
-    "codex",
-    "antigravity",
-    "deepseek",
-    "pi",
-    "opencode",
-];
+/// Whether the clipboard window sends to `client`: by what its brand does.
+pub fn offers(client: &str) -> bool {
+    agent_hud_platform::brand::takes_the_persons_words(client).unwrap_or(false)
+}
 
 /// Where the person's words go: a session there is, or a new one of
 /// `client` in `folder` (empty: a task folder of its own).
@@ -30,9 +25,23 @@ pub const USER_CLIENTS: [&str; 6] = [
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum UserTarget {
     #[serde(rename_all = "camelCase")]
-    Session { client: String, session_id: String },
+    Session {
+        client: String,
+        session_id: String,
+        /// A permission mode the person changed the session to, one of the
+        /// row's `permissions`; none leaves it as it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission: Option<String>,
+    },
     #[serde(rename_all = "camelCase")]
-    New { client: String, folder: String },
+    New {
+        client: String,
+        folder: String,
+        /// The permission level the person picked, one the start offers
+        /// (`starts[].permissions`); none runs in the client's own default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission: Option<String>,
+    },
 }
 
 impl Messaging {
@@ -45,15 +54,15 @@ impl Messaging {
         self.sync_targets(host, &extras);
         let language = language(host.snapshot);
         let loaded = self.loaded();
-        let offered = |client: &str| {
-            USER_CLIENTS.contains(&client)
+        let offered = |client: &str, what| {
+            offers(client)
                 && self
-                    .user_client_off(client, host.snapshot, language)
+                    .user_client_off(client, what, host.snapshot, language)
                     .is_none()
         };
         let mut rows = sessions(host.snapshot)
             .chain(extras.iter())
-            .filter(|session| offered(session["source"].as_str().unwrap_or("")))
+            .filter(|session| offered(session["source"].as_str().unwrap_or(""), Use::Messages))
             .filter_map(|session| {
                 let id = session["id"].as_str().unwrap_or_default();
                 let client = session["source"].as_str().unwrap_or_default();
@@ -72,6 +81,14 @@ impl Messaging {
                 }
                 let folder =
                     started_in(session).or_else(|| session["cwd"].as_str().map(Into::into));
+                // Its permission mode where Agent HUD set one, and the levels
+                // a message from here may change it to now.
+                let kind = Provider::parse(client);
+                let mode = kind.and_then(|kind| self.clients.permission_mode(kind, id));
+                let modes = kind
+                    .filter(|kind| self.clients.message_choices(*kind, id, By::Here).permission)
+                    .map(|kind| self.starts.permission_levels(kind))
+                    .unwrap_or_default();
                 Some(json!({
                     "id": id,
                     "client": client,
@@ -86,6 +103,8 @@ impl Messaging {
                     "reachable": reachable,
                     "reason": reason,
                     "updatedAt": session["updatedAt"],
+                    "permission": mode,
+                    "permissions": modes,
                 }))
             })
             .collect::<Vec<_>>();
@@ -94,31 +113,35 @@ impl Messaging {
             .starts
             .offers_by(&all_sessions(host.snapshot), By::Here)
             .into_iter()
-            .filter(|offer| offered(offer.provider.as_str()))
+            .filter(|offer| offered(offer.provider.as_str(), Use::Starts))
             .map(|offer| {
                 json!({
                     "client": offer.provider.as_str(),
                     "folders": offer.folders,
                     "withoutFolder": offer.without_folder,
+                    // Its levels, its default marked (`StartOffer::permissions`).
+                    "permissions": offer.permissions,
                 })
             })
             .collect::<Vec<_>>();
         json!({"sessions": rows, "starts": starts})
     }
 
-    /// Why the window does not offer `client` now, if it does not: the person
+    /// Why the window does not offer `client` now for `what` (messages into
+    /// its sessions or starts of new ones), if it does not: the person
     /// turned the agent off in Agent HUD, or its own "Send messages" switch
     /// (Claude Code's and DeepSeek Harness's), or Agent HUD closed it.
     fn user_client_off(
         &self,
         client: &str,
+        what: Use,
         snapshot: &Value,
         language: Language,
     ) -> Option<String> {
         if !agent_on(snapshot, client) {
             return Some(words::client_off(language, client));
         }
-        if let Some(reason) = self.closed(client, Use::Messages, By::Here, language) {
+        if let Some(reason) = self.closed(client, what, By::Here, language) {
             return Some(reason);
         }
         match client {
@@ -145,32 +168,58 @@ impl Messaging {
         }
         let surface = Surface::new(Category::Desktop, AGENT_HUD);
         match target {
-            UserTarget::Session { client, session_id } => {
-                self.user_into(client, session_id, text, &surface, host, now)
-            }
-            UserTarget::New { client, folder } => {
-                self.user_start(client, folder, text, &surface, host, now)
-            }
+            UserTarget::Session {
+                client,
+                session_id,
+                permission,
+            } => self.user_into(
+                client,
+                session_id,
+                permission.as_deref(),
+                text,
+                &surface,
+                host,
+                now,
+            ),
+            UserTarget::New {
+                client,
+                folder,
+                permission,
+            } => self.user_start(
+                client,
+                folder,
+                permission.as_deref(),
+                text,
+                &surface,
+                host,
+                now,
+            ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn user_into(
         &mut self,
         client: &str,
         session_id: &str,
+        permission: Option<&str>,
         text: &str,
         surface: &Surface,
         host: &Host<'_>,
         now: i64,
     ) -> Result<Value> {
         let language = language(host.snapshot);
-        if !USER_CLIENTS.contains(&client) {
+        if !offers(client) {
             return Ok(refused(&words::other_client(language)));
         }
-        if let Some(reason) = self.user_client_off(client, host.snapshot, language) {
+        if let Some(reason) = self.user_client_off(client, Use::Messages, host.snapshot, language) {
             return Ok(refused(&reason));
         }
-        let extras = self.live_extras(host);
+        let mut extras = self.live_extras(host);
+        // One the recent list leaves out that the app's index knows (Open #232).
+        if find_in_any(host.snapshot, &extras, client, session_id).is_none() {
+            extras.extend(self.indexed_session(host, Some(client), session_id));
+        }
         self.sync_targets(host, &extras);
         let Some(session) = find_in_any(host.snapshot, &extras, client, session_id) else {
             return Ok(refused(&words::unknown(language)));
@@ -195,6 +244,9 @@ impl Messaging {
             operation: Operation::Enqueue,
             expected_turn_id: None,
             model: None,
+            images: Vec::new(),
+            permission: permission.map(str::to_owned),
+            reasoning_effort: None,
         };
         let asked = Asked {
             by: By::Here,
@@ -263,7 +315,8 @@ mod user_tests {
             session,
             UserTarget::Session {
                 client: "codex".into(),
-                session_id: "abc".into()
+                session_id: "abc".into(),
+                permission: None,
             }
         );
         let new: UserTarget =
@@ -273,8 +326,17 @@ mod user_tests {
             new,
             UserTarget::New {
                 client: "claude".into(),
-                folder: String::new()
+                folder: String::new(),
+                permission: None,
             }
+        );
+        // A level the person picked rides along; an older window names none.
+        let picked: UserTarget = serde_json::from_value(
+            json!({"kind": "new", "client": "claude", "folder": "", "permission": "plan"}),
+        )
+        .unwrap();
+        assert!(
+            matches!(picked, UserTarget::New { permission: Some(ref level), .. } if level == "plan")
         );
     }
 

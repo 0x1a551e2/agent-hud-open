@@ -1,8 +1,11 @@
 //! Provider account readings on one worker, one at a time, with one result
 //! cache outside the Runtime mutex. A reading holds the collection gate, so it
 //! never overlaps a local pass either.
-//! Cadence (`schedule`): 180 s quiet, 120 s running, each plus a random spread
-//! of 0–60 s; 5–15 s after the last turn that ended; >= 60 s per account.
+//! Cadence (`schedule`), by each provider's pace (`agents::account::pace`,
+//! chosen in Settings): by default 180 s quiet, 120 s running, each plus a
+//! random spread of 0–60 s; 5–15 s after the last turn that ended; >= 60 s
+//! per account. Other steps scale these; a provider read only on Refresh
+//! has no timer.
 //!
 //! Each provider states its own facts (`agents::account::Provider`): how it
 //! is read, whose work spends its windows, what a failure means. Everything
@@ -52,13 +55,26 @@ pub(super) struct AccountContext {
     pub children: Arc<Mutex<Vec<Weak<Mutex<Child>>>>>,
     pub cancelled: Arc<AtomicBool>,
     pub copilot_consent: Arc<AtomicBool>,
+    pub grok_bot_consent: Arc<AtomicBool>,
     /// The relay addresses the owner agreed to read (`relays::CONSENT`).
     pub relay_consent: Arc<Mutex<HashSet<String>>>,
     /// How far each agent's quota may be read (`quota_reading::SETTING`).
     pub quota_levels: Arc<Mutex<HashMap<String, agents::account::QuotaReading>>>,
+    /// How often each clock reads on its own (`pace::SETTING`), by clock id;
+    /// a clock not named keeps its default.
+    pub paces: Arc<Mutex<HashMap<String, agents::account::Pace>>>,
+    /// The way chosen for each provider's quota (`ways::SETTING`); a
+    /// provider not named is read in its own order.
+    pub quota_sources: Arc<Mutex<HashMap<String, String>>>,
+    /// The providers whose accounts show as one (`together::SETTING`).
+    pub accounts_together: Arc<Mutex<HashSet<String>>>,
+    /// The routes the last readings were made on (`agents::access::route`).
+    pub routes: Arc<Mutex<Vec<&'static agents::access::Route>>>,
     /// A web sign-in being tried before it is kept (`WebSignInDesk::accepts`):
     /// the provider and the session, the only one a reading then sees.
     pub trial_web: Option<(String, agents::account::WebSession)>,
+    /// Why the account is read now.
+    pub occasion: agents::account::Occasion,
 }
 use agent_hud_agents::account::Reading as AccountReading;
 
@@ -103,10 +119,17 @@ struct PageReading {
 struct Control {
     stopped: bool,
     force: HashSet<String>,
+    /// The forced ones the person asked for (`refresh`), and no one else: a
+    /// callback, a setting or a sign-in forces a reading without a word here.
+    asked: HashSet<String>,
+    /// The provider being read because the person asked, while it is.
+    asking: Option<&'static str>,
     enabled: HashSet<String>,
     /// Sources with a turn running that was heard from in the last 300 s.
     running: HashSet<String>,
     finished: HashMap<String, i64>,
+    /// Each provider's pace, as `AccountContext::paces` holds it.
+    paces: HashMap<String, agents::account::Pace>,
     entries: BTreeMap<&'static str, Entry>,
     /// Status pages by address.
     pages: HashMap<&'static str, PageReading>,
@@ -121,7 +144,9 @@ pub struct AccountService {
     shared: Arc<Shared>,
     context: AccountContext,
     gate: CollectionGate,
-    openrouter_prices: Arc<Mutex<openrouter_prices::PriceMap>>,
+    /// The providers its worker reads.
+    readers: Providers,
+    openrouter_prices: openrouter_prices::Store,
 }
 
 impl AccountService {
@@ -131,22 +156,8 @@ impl AccountService {
         enabled: HashSet<String>,
         gate: CollectionGate,
     ) -> Result<Self, String> {
-        let service =
-            Self::with_readers(home, data_dir.clone(), enabled, gate, agents::ACCOUNTS)?;
-        let cached = openrouter_prices::load(&data_dir);
-        if !cached.is_empty() {
-            *service
-                .openrouter_prices
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = cached;
-        }
-        openrouter_prices::spawn(
-            service.context.http.clone(),
-            data_dir,
-            Arc::clone(&service.openrouter_prices),
-            Arc::clone(&service.shared),
-            Arc::clone(&service.context.cancelled),
-        );
+        let service = Self::with_readers(home, data_dir, enabled, gate, agents::ACCOUNTS)?;
+        openrouter_prices::start(&service.context, &service.shared, &service.openrouter_prices);
         Ok(service)
     }
     fn with_readers(
@@ -196,17 +207,26 @@ impl AccountService {
             children: Arc::new(Mutex::new(Vec::new())),
             cancelled: Arc::new(AtomicBool::new(false)),
             copilot_consent: Arc::new(AtomicBool::new(false)),
+            grok_bot_consent: Arc::new(AtomicBool::new(false)),
             relay_consent: Arc::new(Mutex::new(HashSet::new())),
             quota_levels: Arc::new(Mutex::new(HashMap::new())),
+            quota_sources: Arc::new(Mutex::new(HashMap::new())),
+            paces: Arc::new(Mutex::new(HashMap::new())),
+            accounts_together: Arc::new(Mutex::new(HashSet::new())),
+            routes: Arc::new(Mutex::new(agents::access::route::all_on())),
             trial_web: None,
+            occasion: Default::default(),
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(Control {
                 stopped: false,
                 force: HashSet::new(),
+                asked: HashSet::new(),
+                asking: None,
                 enabled,
                 running: HashSet::new(),
                 finished: HashMap::new(),
+                paces: HashMap::new(),
                 entries,
                 pages: HashMap::new(),
                 account_homes: restored.account_homes,
@@ -225,14 +245,12 @@ impl AccountService {
             shared,
             context,
             gate,
-            openrouter_prices: Arc::new(Mutex::new(HashMap::new())),
+            readers,
+            openrouter_prices: openrouter_prices::empty(),
         })
     }
-    pub fn openrouter_prices(&self) -> HashMap<String, [i128; 4]> {
-        self.openrouter_prices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    pub fn openrouter_prices(&self) -> Arc<HashMap<String, [i128; 4]>> {
+        openrouter_prices::snapshot(&self.openrouter_prices)
     }
     pub fn set_waker(&self, waker: Waker) {
         self.shared
@@ -272,14 +290,25 @@ impl AccountService {
             let _ = child.lock().unwrap_or_else(PoisonError::into_inner).kill();
         }
     }
+    /// The person asked for every reading again.
     pub fn refresh(&self) {
         let mut state = self
             .shared
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let enabled = state.enabled.clone();
-        state.force.extend(enabled);
+        // Only what the worker reads: an agent on with no reader of its own
+        // (Pi, read through Codex's) would stay asked for, and the panel's
+        // refresh turn, until the end of its wait.
+        let enabled: Vec<String> = self
+            .readers
+            .iter()
+            .map(|facts| facts.id)
+            .filter(|id| state.enabled.contains(*id))
+            .map(str::to_owned)
+            .collect();
+        state.force.extend(enabled.iter().cloned());
+        state.asked.extend(enabled);
         self.shared.wake.notify_all();
     }
 }

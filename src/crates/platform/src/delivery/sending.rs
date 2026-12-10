@@ -1,7 +1,9 @@
 //! Sending one message: checked, journaled before any client is asked, and
 //! read back or withdrawn by its request identity.
 use super::journal::{digest, read_attempt, write_attempt, Attempt};
+use super::way::way_of;
 use super::*;
+use agent_hud_agents::brand::Means;
 use std::{fs, sync::PoisonError};
 
 impl LocalClients {
@@ -19,6 +21,9 @@ impl LocalClients {
         asked: Asked<'_>,
         now: SystemTime,
     ) -> Result<Receipt> {
+        if let Some(refused) = self.codex_turn_refused(&request) {
+            return Err(refused);
+        }
         validate(&request)?;
         let gate = self.gate(request.provider, &request.session_id);
         let _guard = gate
@@ -53,6 +58,19 @@ impl LocalClients {
             ..asked
         };
         check_open(self.access, request.provider, Use::Messages, asked)?;
+        // A thinking or permission level goes only where its route applies
+        // one (Codex, which takes none, said so in `validate`): a permission
+        // mode alone into a session reached through its client's ACP server,
+        // which the next words set first (`acp::AcpDriver::want_mode`).
+        let acp_mode = request.reasoning_effort.is_none()
+            && request.permission.is_some()
+            && self.to_server(request.provider, &request.session_id);
+        if request.sets_session() && !acp_mode {
+            return Err(Failure::Unsupported(format!(
+                "A message to {} cannot set a thinking or permission level",
+                request.provider.as_str()
+            )));
+        }
         let target = self
             .targets
             .lock()
@@ -103,28 +121,62 @@ impl LocalClients {
             settled: false,
         };
         write_attempt(&file, &attempt, true)?;
-        let sent = match request.provider {
-            Provider::Claude => ClaudeChannel::new(self.paths.claude_channel.clone())
-                .leave(&request, now)
-                .map(|state| {
-                    receipt.state = state;
-                    receipt.reason = None;
-                    receipt.clone()
-                }),
-            Provider::Codex => {
-                self.codex
-                    .deliver(&self.paths.codex_data, &target, &request, self.timeout)
+        // An agent with a brand goes the way its brand says, by what the
+        // message asks for; the others by their own arm below.
+        // A session Agent HUD started with the client's own server is
+        // that server's; a way behind a switch is on as the rules in use
+        // say (the saved switches, outside tests).
+        let ours = self.to_server(request.provider, &request.session_id);
+        let service_on =
+            closed_entirely(self.access, Provider::Antigravity, Use::LocalService).is_none();
+        let on = |switch: &agent_hud_agents::brand::Switch| {
+            if switch.id == agent_hud_agents::antigravity::brand::LANGUAGE_SERVER.id {
+                service_on
+            } else {
+                crate::brand::switched_on(switch)
             }
-            Provider::Antigravity => self.antigravity.deliver(&target, &request, self.timeout),
-            Provider::DeepSeek => self
-                .deepseek()
-                .and_then(|channel| channel.leave(&request, now))
-                .map(|(state, turn)| {
-                    receipt.state = state;
-                    receipt.turn_id = turn;
-                    receipt.reason = None;
-                    receipt.clone()
-                }),
+        };
+        let way = way_of(&request, ours, &on);
+        let sent = match request.provider {
+            Provider::Claude => match way {
+                Some(Ok(Means::Plugin)) => ClaudeChannel::new(self.paths.claude_channel.clone())
+                    .leave(&request, now)
+                    .map(|state| {
+                        receipt.state = state;
+                        receipt.reason = None;
+                        receipt.clone()
+                    }),
+                Some(Err(why)) => Err(Failure::Unsupported(why)),
+                _ => Err(Failure::Unsupported("Claude has no such way".into())),
+            },
+            // Codex's transport is asked only where the brand has a way.
+            Provider::Codex => match way {
+                Some(Err(why)) => Err(Failure::Unsupported(why)),
+                _ => self
+                    .codex
+                    .deliver(&self.paths.codex_data, &target, &request, self.timeout),
+            },
+            // Its ACP server for the sessions Agent HUD started with it;
+            // its language server, while that switch is on, for the rest.
+            Provider::Antigravity => match way {
+                Some(Ok(Means::Acp)) => self.send_to_started(&request, &receipt),
+                Some(Ok(Means::LanguageServer)) => {
+                    self.antigravity.deliver(&target, &request, self.timeout)
+                }
+                Some(Err(why)) => Err(Failure::Unsupported(why)),
+                _ => Err(Failure::Unsupported("Antigravity has no such way".into())),
+            },
+            Provider::DeepSeek => match way {
+                Some(Err(why)) => Err(Failure::Unsupported(why)),
+                _ => self.deepseek(),
+            }
+            .and_then(|channel| channel.leave(&request, now))
+            .map(|(state, turn)| {
+                receipt.state = state;
+                receipt.turn_id = turn;
+                receipt.reason = None;
+                receipt.clone()
+            }),
             Provider::Cursor
             | Provider::Trae
             | Provider::WorkBuddy
@@ -149,9 +201,7 @@ impl LocalClients {
             }
         };
         match sent {
-            Ok(value) => {
-                receipt = value;
-            }
+            Ok(value) => receipt = value,
             Err(error) => {
                 receipt.state = if error == Failure::AcceptanceUncertain {
                     DeliveryState::Uncertain
@@ -239,7 +289,7 @@ impl LocalClients {
             .or_default()
             .clone()
     }
-    fn deepseek(&self) -> Result<&DeepSeekChannel> {
+    pub(super) fn deepseek(&self) -> Result<&DeepSeekChannel> {
         self.deepseek
             .as_ref()
             .ok_or_else(|| Failure::Unavailable(deepseek::UNAVAILABLE_REASON.into()))
@@ -253,6 +303,13 @@ fn validate(request: &SendRequest) -> Result<()> {
         || request.text.len() > 1024 * 1024
     {
         return Err(Failure::InvalidInput("session/request/text".into()));
+    }
+    // Codex says itself what it never takes, before anything is recorded.
+    if let Some(why) = (request.provider == Provider::Codex)
+        .then(|| codex::refusal(request))
+        .flatten()
+    {
+        return Err(why);
     }
     // A steer names the turn it expects, or none: then it goes into the turn
     // in progress when the client is asked, and is refused when there is none.

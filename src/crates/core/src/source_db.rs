@@ -33,6 +33,17 @@ fn opencode_legacy(path: &Path, source: &str) -> bool {
         && agent_hud_agents::opencode::legacy::accepts(path)
 }
 
+/// Whether `path` is read as a SQLite database (as opposed to JSONL/JSON files
+/// routed through `source_db`).
+pub(super) fn is_sqlite_source(path: &Path, source: &str) -> bool {
+    !(source_batches::accepts(path, source)
+        || source == "grok-bot"
+        || source == "droid"
+        || opencode_legacy(path, source)
+        || agent_hud_agents::hooks::turn_log::accepts(path)
+        || agent_hud_agents::cline::transcript::accepts(path, source))
+}
+
 pub(crate) fn accepts(path: &Path, source: &str) -> bool {
     if opencode_legacy(path, source)
         || agent_hud_agents::cline::transcript::accepts(path, source)

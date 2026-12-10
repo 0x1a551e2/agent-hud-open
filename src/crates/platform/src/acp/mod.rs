@@ -1,6 +1,7 @@
 //! Drives a coding agent through its own Agent Client Protocol server
-//! (`kimi acp`) for what its hooks and plugins cannot do: start a session,
-//! or put a message into one that sits idle. Kimi Code CLI is the first.
+//! (`kimi acp`, `agy acp`) for what its hooks and plugins cannot do: start a
+//! session, or put a message into one that sits idle. Kimi Code CLI was the
+//! first; Antigravity CLI's server is given a data folder of its own.
 //!
 //! The protocol itself is spoken by a helper, `agent-hud-acp`
 //! (`src/apps/acp`), which runs the agents; here are the orders to it and
@@ -25,7 +26,10 @@ pub(crate) use helper::is_helper;
 pub use helper::{Helper, Launch, PackagedHelper};
 use std::{path::Path, sync::Arc, time::Duration};
 use wire::Order;
-pub use wire::{AcpError, AgentCommand, ChoiceKind, ErrorMark, PermissionAsk, PermissionChoice};
+pub use wire::{
+    AcpError, AgentAbout, AgentCommand, ChoiceKind, ErrorMark, PermissionAsk, PermissionChoice,
+    SessionOption, TurnEnd,
+};
 
 /// Agent HUD's sessions in agents it drives over the protocol. One per app,
 /// shared. Only `delivery` has one: what it does with it first asks Agent
@@ -78,7 +82,8 @@ impl Acp {
         })
     }
 
-    /// A new session in `folder` (absolute) with `text` as its first prompt.
+    /// A new session in `folder` (absolute) with `text` as its first prompt,
+    /// `options` set on it first.
     /// Returns the session id once the agent took the prompt; the turn runs
     /// on.
     /// An order that takes a minute is given up, here and in `send`:
@@ -88,18 +93,21 @@ impl Acp {
         command: &AgentCommand,
         folder: &Path,
         text: &str,
+        options: &[SessionOption],
     ) -> Result<String, AcpError> {
         let session = self.client.order(|id| Order::Start {
             id,
             command: command.clone(),
             folder: folder.into(),
             text: text.into(),
+            options: options.to_vec(),
         })?;
         session.ok_or_else(|| AcpError::Failed("the agent named no session".into()))
     }
 
     /// `text` into the existing session `session`, opened in `folder` for
-    /// it. Returns once the agent took the prompt; the turn runs on. While a
+    /// it, `options` set on it first (a mode the person changed it to).
+    /// Returns once the agent took the prompt; the turn runs on. While a
     /// turn Agent HUD sent still runs there it refuses, so the caller can
     /// queue the text instead.
     pub(crate) fn send(
@@ -108,6 +116,7 @@ impl Acp {
         session: &str,
         folder: &Path,
         text: &str,
+        options: &[SessionOption],
     ) -> Result<(), AcpError> {
         let sent = self.client.order(|id| Order::Send {
             id,
@@ -115,13 +124,73 @@ impl Acp {
             session: session.into(),
             folder: folder.into(),
             text: text.into(),
+            options: options.to_vec(),
         });
         sent.map(drop)
+    }
+
+    /// `text` as a second prompt into the turn Agent HUD sent that runs in
+    /// `session`. Returns once the agent took it.
+    pub(crate) fn steer(
+        &self,
+        command: &AgentCommand,
+        session: &str,
+        text: &str,
+    ) -> Result<(), AcpError> {
+        let sent = self.client.order(|id| Order::Steer {
+            id,
+            command: command.clone(),
+            session: session.into(),
+            text: text.into(),
+        });
+        sent.map(drop)
+    }
+
+    /// Has `command`'s agent stop the turn an earlier run left in `session`:
+    /// it is opened in `folder`, cancelled and closed.
+    pub(crate) fn halt(
+        &self,
+        command: &AgentCommand,
+        session: &str,
+        folder: &Path,
+    ) -> Result<(), AcpError> {
+        let halted = self.client.order(|id| Order::Halt {
+            id,
+            command: command.clone(),
+            session: session.into(),
+            folder: folder.into(),
+        });
+        halted.map(drop)
+    }
+
+    /// Asks `client`'s agent to stop the turn Agent HUD sent that runs in
+    /// `session`. False where none runs, as the helper last said: nothing
+    /// is asked then. The turn's end says how it ended.
+    pub(crate) fn cancel(&self, client: &str, session: &str) -> bool {
+        self.client.cancel(client, session)
     }
 
     /// Whether a turn Agent HUD sent still runs in `session`.
     pub fn running(&self, client: &str, session: &str) -> bool {
         self.client.turn_runs(client, session)
+    }
+
+    /// What `client`'s server said of itself when it was last started in
+    /// this run: its version, what it offers and how it is signed in to.
+    pub fn about(&self, client: &str) -> Option<AgentAbout> {
+        self.client.about(client)
+    }
+
+    /// Has `told` told, on a thread of its own, whenever a turn Agent HUD
+    /// sent ends: the client and its session.
+    pub(crate) fn on_idle(&self, told: client::Idle) {
+        self.client.on_idle(told);
+    }
+
+    /// How the last turns Agent HUD sent into `session` ended, the oldest
+    /// first, each with when the app heard of it (milliseconds).
+    pub fn ends(&self, client: &str, session: &str) -> Vec<(u64, TurnEnd)> {
+        self.client.ends(client, session)
     }
 
     /// Why no agent can be driven now, for the person: this copy of Agent

@@ -5,9 +5,9 @@
 //! is due again at once, and is replaced by the first reading of this run, or
 //! kept and marked stale if that reading fails.
 //!
-//! The copy is rewritten at most every five minutes, as Open does, and once
-//! more when the service stops, so the next launch starts from the readings
-//! the app last showed.
+//! The copy is rewritten at most every five minutes, as Open does, at once
+//! after a reading the person asked for, and once more when the service
+//! stops, so the next launch starts from the readings the app last showed.
 use super::{AccountReading, Entry, Providers};
 use serde_json::{json, Value};
 use std::{
@@ -69,6 +69,7 @@ pub(super) fn load(data_dir: &Path, readers: Providers) -> Restored {
                 services: rows(&saved["services"]),
                 failure: None,
                 unreviewed_hooks: vec![],
+                tried: rows(&saved["tried"]),
             };
             Some((reading, checked_at))
         })
@@ -100,6 +101,7 @@ pub(super) fn copy(
                 "notice": reading.notice,
                 "sessionRecords": reading.session_records,
                 "services": reading.services,
+                "tried": reading.tried,
             }))
         })
         .collect::<Vec<_>>();

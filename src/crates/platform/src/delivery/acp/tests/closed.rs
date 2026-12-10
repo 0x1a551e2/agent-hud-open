@@ -17,6 +17,7 @@ const fn no_wake(agent: &'static str, by: &'static [By]) -> Closed {
         uses: &[Use::Wake],
         by,
         basis: Basis::Unclear,
+        opened_by: &[],
         policy: "",
         about: None,
         checked: "",
@@ -227,6 +228,8 @@ fn a_start_closed_to_an_agent_reaches_nothing_and_an_earlier_one_stands() {
         title: None,
         model: None,
         reasoning_effort: None,
+        app: None,
+        permission: None,
     };
     for refused in [
         closed.start_as(request.clone(), &offers, By::Agent),
@@ -236,7 +239,8 @@ fn a_start_closed_to_an_agent_reaches_nothing_and_an_earlier_one_stands() {
         let Err(Failure::Unsupported(reason)) = refused else {
             panic!("{refused:?}");
         };
-        assert_eq!(reason, "Agent HUD has turned this off for kimi for now");
+        // Off until the person turns on Kimi Code's KAP route.
+        assert_eq!(reason, "This is off for kimi until the person at this computer turns on a route to it in Agent HUD (Settings → Messages), which says first what the route risks");
     }
     assert!(fake.log().is_empty(), "{:?}", fake.log());
 

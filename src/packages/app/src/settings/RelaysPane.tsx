@@ -13,19 +13,23 @@ import {
   Notice,
   Page,
   Row,
+  RowValue,
   Section,
   type SettingsPaneProps,
 } from "./SettingsPrimitives";
+import { ApiProfileRow, ApiRename } from "./ApiProfiles";
 import { RelayForm, RelayKindForm } from "./RelayForms";
 import { usePending } from "./use-pending";
 
 /**
- * The relay page: every relay once, by its address, whether a client's
+ * The API page: every API or relay an agent goes through once, by its address, whether a client's
  * configuration names it or the owner added it by hand. Each row says where
  * it was found, which agents use it, what kind of relay it is and what it has
  * left; its switch lets Agent HUD read the balance (a relay added by hand is
  * always read, and is removed instead). The type is chosen by hand only when
- * sniffing found none, or to change that choice.
+ * sniffing found none, or to change that choice. A balance read with a key
+ * from an agent's own settings has a row too (`ApiProfileRow`); any of them
+ * can be given a name.
  */
 export function RelaysPane({ snapshot, action }: SettingsPaneProps) {
   const t = useT();
@@ -34,7 +38,13 @@ export function RelaysPane({ snapshot, action }: SettingsPaneProps) {
   const [adding, setAdding] = useState(false);
   // The relay address whose type is being chosen by hand.
   const [choosing, setChoosing] = useState<string | null>(null);
+  // The relay whose name is being changed.
+  const [naming, setNaming] = useState<string | null>(null);
   const relays = snapshot.relays ?? [];
+  const apis = snapshot.apis ?? [];
+  const keyed = apis.filter((profile) => profile.vendor !== "relay");
+  const profileOf = (relay: RelaySource) =>
+    apis.find((profile) => profile.host === relay.provider);
   const consented = snapshot.settings.relayReading ?? [];
   const agentName = (id: string) =>
     snapshot.providers.find((provider) => provider.id === id)?.name ?? id;
@@ -94,12 +104,11 @@ export function RelaysPane({ snapshot, action }: SettingsPaneProps) {
       );
     return t("Balance not read yet");
   };
-  const facts = (relay: RelaySource, agreed: boolean) =>
+  const facts = (relay: RelaySource) =>
     [
-      relay.name ? relay.provider : undefined,
+      relay.name || profileOf(relay)?.renamed ? relay.provider : undefined,
       users(relay),
       kind(relay),
-      balance(relay, agreed),
     ]
       .filter(Boolean)
       .map((part, index) => (
@@ -116,21 +125,27 @@ export function RelaysPane({ snapshot, action }: SettingsPaneProps) {
           // The header's action slot is muted for counts and notes; the
           // page's main button keeps the normal text colour.
           <span className="contents text-foreground">
+            <LinkButton
+              disabled={pending}
+              onClick={() => void perform(() => action("refresh"))}
+            >
+              {t("Read again")}
+            </LinkButton>
             <SmallButton
               disabled={pending || adding}
               onClick={() => setAdding(true)}
             >
-              {t("Add a relay")}
+              {t("Add an API")}
             </SmallButton>
           </span>
         }
         footer={
           relays.some((relay) => !relay.manual)
             ? t(
-                "Turn a relay on to read its balance with its own key. The key stays on this computer and goes only to that relay.",
+                "Turn an API on to read its balance with its own key. The key stays on this computer and goes only to that API.",
               )
             : t(
-                "Balances are read with each relay's own key. The key stays on this computer and goes only to that relay.",
+                "Balances are read with each API's own key. The key stays on this computer and goes only to that API.",
               )
         }
       >
@@ -148,7 +163,19 @@ export function RelaysPane({ snapshot, action }: SettingsPaneProps) {
             }
           />
         )}
+        {keyed.map((profile) => (
+          <ApiProfileRow
+            key={profile.id}
+            t={t}
+            snapshot={snapshot}
+            profile={profile}
+            action={action}
+            pending={pending}
+            perform={perform}
+          />
+        ))}
         {relays.map((relay) => {
+          const profile = profileOf(relay);
           const agreed = relay.manual || consented.includes(relay.provider);
           // The type is chosen by hand only when sniffing found none, or to
           // change a choice made before.
@@ -156,10 +183,19 @@ export function RelaysPane({ snapshot, action }: SettingsPaneProps) {
           return (
             <Fragment key={relay.provider}>
               <Row
-                title={relay.name ?? relay.provider}
+                title={profile?.renamed ?? relay.name ?? relay.provider}
                 tag={origin(relay)}
-                detail={facts(relay, agreed)}
+                detail={facts(relay)}
               >
+                <RowValue>{balance(relay, agreed)}</RowValue>
+                {profile && naming !== relay.provider && (
+                  <LinkButton
+                    disabled={pending}
+                    onClick={() => setNaming(relay.provider)}
+                  >
+                    {t("Rename")}
+                  </LinkButton>
+                )}
                 {choosable && choosing !== relay.provider && (
                   <LinkButton
                     disabled={pending}
@@ -201,6 +237,21 @@ export function RelaysPane({ snapshot, action }: SettingsPaneProps) {
                   />
                 )}
               </Row>
+              {profile && naming === relay.provider && (
+                <ApiRename
+                  t={t}
+                  profile={profile}
+                  pending={pending}
+                  save={(name) =>
+                    void perform(() =>
+                      action("set_api_profile", { id: profile.id, name }),
+                    ).then((saved) => {
+                      if (saved) setNaming(null);
+                    })
+                  }
+                  onCancel={() => setNaming(null)}
+                />
+              )}
               {choosing === relay.provider && (
                 <RelayKindForm
                   t={t}
@@ -223,8 +274,8 @@ export function RelaysPane({ snapshot, action }: SettingsPaneProps) {
             </Fragment>
           );
         })}
-        {relays.length === 0 && !adding && (
-          <Row muted title={t("No relays yet")} />
+        {relays.length + keyed.length === 0 && !adding && (
+          <Row muted title={t("No APIs yet")} />
         )}
       </Section>
     </Page>

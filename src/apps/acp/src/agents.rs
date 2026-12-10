@@ -6,11 +6,13 @@
 //! The agent picks the protocol version. Each process is first spoken to in
 //! v2; an agent that answers with v1 is started again and spoken to in v1,
 //! and from then on, for the rest of this run, straight away.
+mod stops;
+
 use crate::{
     events::{Asks, Events, Reply},
     link::{Connector, Link},
     v1, v2,
-    wire::{AcpError, AgentCommand, Event},
+    wire::{AcpError, AgentCommand, Event, SessionOption},
 };
 use futures::{
     channel::{mpsc, oneshot},
@@ -37,6 +39,7 @@ pub enum Job {
     Start {
         folder: PathBuf,
         text: String,
+        options: Vec<SessionOption>,
         reply: Reply,
     },
     /// `text` into the existing `session`; replied to once the agent took
@@ -45,8 +48,25 @@ pub enum Job {
         session: String,
         folder: PathBuf,
         text: String,
+        options: Vec<SessionOption>,
         reply: Reply,
     },
+    /// Open this session, cancel the turn another run left in it, and
+    /// close it; replied to once that is done.
+    Halt {
+        session: String,
+        folder: PathBuf,
+        reply: Reply,
+    },
+    /// `text` as a second prompt into the turn that runs in this open
+    /// session; replied to once the agent took it.
+    Steer {
+        session: String,
+        text: String,
+        reply: Reply,
+    },
+    /// Stop the turn that runs in this session.
+    Cancel(String),
     /// Close these sessions and end the connection: the helper exits.
     Stop(Vec<String>),
 }
@@ -78,13 +98,20 @@ pub struct State {
 /// A running agent process.
 pub struct Process {
     pub id: u64,
-    jobs: mpsc::UnboundedSender<Job>,
+    pub(crate) jobs: mpsc::UnboundedSender<Job>,
     thread: JoinHandle<()>,
     /// Ends its connection at once, which kills the process.
     kill: oneshot::Sender<()>,
     /// The sessions with an order under way, by id, and whether its words
     /// have left, so that a turn runs there.
     pub turns: HashMap<String, bool>,
+    /// The sessions a second prompt went into, each with how many of those
+    /// have not ended: the order whose turn ends while one is under way
+    /// leaves the session open for it.
+    pub steers: HashMap<String, usize>,
+    /// The sessions whose turn ended and which are being closed: no second
+    /// prompt goes into them.
+    pub closing: HashSet<String>,
     /// `Start`s whose session the agent has not made yet.
     pub starting: usize,
     /// Counts the orders done with, so a grace period knows whether another
@@ -130,6 +157,7 @@ impl Agents {
         command: AgentCommand,
         folder: PathBuf,
         text: String,
+        options: Vec<SessionOption>,
         reply: Reply,
     ) {
         let mut state = self.lock();
@@ -139,6 +167,7 @@ impl Agents {
         let job = Job::Start {
             folder,
             text,
+            options,
             reply,
         };
         let _ = process.jobs.unbounded_send(job);
@@ -152,6 +181,7 @@ impl Agents {
         session: String,
         folder: PathBuf,
         text: String,
+        options: Vec<SessionOption>,
         reply: Reply,
     ) {
         let mut state = self.lock();
@@ -164,6 +194,7 @@ impl Agents {
             session,
             folder,
             text,
+            options,
             reply,
         };
         let _ = process.jobs.unbounded_send(job);
@@ -189,6 +220,8 @@ impl Agents {
                 thread: std::thread::spawn(move || run(agents, command, id, inbox, killed)),
                 kill,
                 turns: HashMap::new(),
+                steers: HashMap::new(),
+                closing: HashSet::new(),
                 starting: 0,
                 rests: 0,
             }
@@ -246,10 +279,18 @@ fn run(
     killed: oneshot::Receiver<()>,
 ) {
     let link = Link::new(&agents, &command, id);
+    // Held until this process of the agent is done with.
+    let _held = match crate::lock::held(&command) {
+        Ok(held) => held,
+        Err(error) => {
+            async_io::block_on(crate::turns::refuse(&link, &mut jobs, error));
+            return link.end(|_| true);
+        }
+    };
     let serving = async {
         loop {
             let transport = (agents.connect)(&command);
-            if agents.lock().v1.contains(&command.client) {
+            if command.v1 || agents.lock().v1.contains(&command.client) {
                 return v1::serve(&link, transport, &mut jobs).await;
             }
             if v2::serve(&link, transport, &mut jobs).await? {
@@ -277,7 +318,11 @@ fn run(
     };
     let reason = AcpError::Failed(format!("{}: {error}", command.client));
     while let Ok(job) = jobs.try_recv() {
-        if let Job::Start { reply, .. } | Job::Send { reply, .. } = job {
+        if let Job::Start { reply, .. }
+        | Job::Send { reply, .. }
+        | Job::Steer { reply, .. }
+        | Job::Halt { reply, .. } = job
+        {
             reply.send(Err(reason.clone()));
         }
     }

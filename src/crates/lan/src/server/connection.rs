@@ -33,12 +33,8 @@ pub(super) fn connection<R: Record>(
         .set_write_timeout(Some(Duration::from_secs(15)))
         .map_err(|_| "LAN write deadline")?;
     let nearby = socket.local_addr().is_ok_and(|here| {
-        crate::os::nearby(
-            address.ip(),
-            here.ip(),
-            &crate::os::addresses(),
-            &crate::os::overlay_addresses(),
-        )
+        let (lan, overlay) = crate::os::addresses();
+        crate::os::nearby(address.ip(), here.ip(), &lan, &overlay)
     });
     let session = rustls::ServerConnection::new(shared.identity.tls.clone())
         .map_err(|_| "LAN TLS session")?;
@@ -127,6 +123,27 @@ pub(super) fn connection<R: Record>(
         }
         let body = body.to_string().into_bytes();
         return reply(200, &[("Content-Type", "application/json".into())], &body);
+    }
+    // The short pairing code's hand-off (`crate::handoff`): asked for before
+    // the phone holds any credential or knows this computer's certificate,
+    // and given once.
+    if let ("GET", Some(name)) = (
+        request.method.as_str(),
+        request.path.strip_prefix("/v1/handoff/"),
+    ) {
+        let sealed = shared
+            .credentials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hand_off(name, now());
+        return match sealed {
+            Some(sealed) => reply(
+                200,
+                &[("Content-Type", "application/octet-stream".into())],
+                &sealed,
+            ),
+            None => reply(404, &[], &[]),
+        };
     }
     let Some(token) = request.bearer() else {
         return reply(401, &[], &[]);

@@ -1,24 +1,45 @@
-//! Codex threads take a message from the desktop app that has them open, from
-//! the shared CLI daemon on macOS and Linux, or through Codex's own queue.
+//! Codex takes a message one way: into its queue (`thread/queue/add`),
+//! through a short-lived `codex app-server` (`queue.rs`). The queue is a
+//! store every Codex on the computer shares, and whichever Codex holds the
+//! thread runs what waits there as a new turn once the thread is idle: the
+//! desktop app, a terminal's Codex, another app's. A thread nobody holds is
+//! woken in the desktop app. On a computer without the desktop app nothing
+//! would ever run it, so a thread nobody holds runs the message in
+//! `codex exec resume` instead (`exec.rs`). A turn is never steered or
+//! stopped, and a message names no model or settings.
 use super::*;
+use agent_hud_agents::brand::Kind;
 use std::path::Path;
 
-mod desktop;
-// How a send reaches Codex: the desktop app's socket and the shared CLI
-// daemon on macOS and Linux; the desktop app's pipe and the queue on Windows.
-#[cfg(unix)]
-#[path = "unix/mod.rs"]
-mod transport;
-#[cfg(windows)]
-#[path = "windows.rs"]
-mod transport;
-pub(super) use transport::{queue_created, start_in_daemon, MODEL_AT_START, OPERATIONS, SUPPORTED};
+mod exec;
 mod model_list;
+mod project;
 #[cfg(windows)]
 mod projects;
+mod queue;
+mod route;
 pub(super) use model_list::{models, persist_started_thread, thread_start};
+pub(super) use project::Project;
 #[cfg(windows)]
-pub(super) use projects::{project_for_folder, projects, Project};
+pub(super) use projects::{project_for_folder, projects};
+#[cfg(all(test, unix))]
+pub(super) use queue::enqueue_through;
+#[cfg(all(test, unix))]
+pub(super) use route::queue_order;
+pub use route::QueueRoute;
+
+/// Agent HUD sends to Codex on every system.
+pub(crate) const SUPPORTED: bool = true;
+/// A new thread's first message runs in the model of whichever Codex takes
+/// it from the queue: none can be named for it.
+pub(crate) const MODEL_AT_START: bool = false;
+/// What a send may ask for: a message, a new thread, and the queue itself.
+pub(crate) const OPERATIONS: &[Operation] =
+    &[Operation::Automatic, Operation::Start, Operation::Enqueue];
+/// Why a steer or a stop does not go to Codex.
+pub(crate) const QUEUE_ONLY: &str = "Codex takes messages only through its queue: they run after the current turn, and a turn can't be stopped from Agent HUD";
+/// Why a message naming a model, thinking or permission level does not go.
+pub(crate) const NO_CHOICES: &str = "A message to a Codex session runs in the session's own model, thinking and permission level, and can't name others";
 
 /// Host injection point for isolated fixtures or a shared native state adapter.
 pub trait CodexTransport: Send + Sync {
@@ -29,25 +50,12 @@ pub trait CodexTransport: Send + Sync {
         request: &SendRequest,
         timeout: Duration,
     ) -> Result<Receipt>;
-    /// Whether something that takes a steer answers in `data` now. A
-    /// fixture always does.
-    fn steer_owner(&self, _data: &Path) -> bool {
-        true
-    }
 }
-/// The installed clients. With `queue` set, an `enqueue` that finds no
-/// shared daemon goes into Codex's queue through a short-lived app-server.
+/// The installed clients, reached through the Codex `queue` names; none
+/// where no Codex is installed.
 #[derive(Clone, Debug, Default)]
 pub struct NativeCodexTransport {
     pub queue: Option<QueueRoute>,
-}
-/// How a message reaches Codex's queue without a shared daemon, and the
-/// folders its desktop app is looked for in to wake a thread nobody has open.
-#[derive(Clone, Debug)]
-pub struct QueueRoute {
-    pub executable: std::path::PathBuf,
-    pub environment: std::collections::BTreeMap<String, String>,
-    pub applications: Vec<std::path::PathBuf>,
 }
 impl CodexTransport for NativeCodexTransport {
     fn deliver(
@@ -57,34 +65,131 @@ impl CodexTransport for NativeCodexTransport {
         request: &SendRequest,
         timeout: Duration,
     ) -> Result<Receipt> {
-        transport::deliver(data, target, request, timeout, self.queue.as_ref())
-    }
-    fn steer_owner(&self, data: &Path) -> bool {
-        transport::steer_owner(data)
+        deliver(
+            &process::NativeProcessRunner,
+            data,
+            target,
+            request,
+            timeout,
+            self.queue.as_ref(),
+        )
     }
 }
 
-/// Adds a message to Codex's queue through a short-lived app-server.
-fn enqueue_stdio(
+/// Why Codex does not take `request` at all, before anything is tried.
+pub(super) fn refusal(request: &SendRequest) -> Option<Failure> {
+    if matches!(request.operation, Operation::Steer | Operation::Interrupt) {
+        return Some(Failure::Unsupported(QUEUE_ONLY.into()));
+    }
+    (request.model.is_some() || request.sets_session())
+        .then(|| Failure::Unsupported(NO_CHOICES.into()))
+}
+
+/// Hands `request` to its thread ([`hand`]), with `runner` opening the
+/// desktop app or starting `codex exec`.
+pub(super) fn deliver(
+    runner: &dyn process::ProcessRunner,
+    data: &Path,
+    target: &SessionTarget,
+    request: &SendRequest,
+    timeout: Duration,
+    queue: Option<&QueueRoute>,
+) -> Result<Receipt> {
+    if let Some(why) = refusal(request) {
+        return Err(why);
+    }
+    let thread = target
+        .thread_id
+        .as_deref()
+        .filter(|thread| valid_uuid(thread))
+        .ok_or_else(|| Failure::InvalidInput("Codex thread identity".into()))?;
+    let route = queue.ok_or_else(|| {
+        Failure::Unavailable("No Codex command line to queue the message through".into())
+    })?;
+    let message_id = format!("agent-hud:{}", request.request_id);
+    let handed = hand(
+        runner,
+        route,
+        data,
+        thread,
+        &request.text,
+        &message_id,
+        timeout,
+    )?;
+    let (state, reason) = match handed {
+        Handed::Queued(reason) => (DeliveryState::Queued, reason),
+        Handed::Running => (DeliveryState::Started, Some(exec::RUNNING.into())),
+    };
+    Ok(Receipt {
+        provider: Provider::Codex,
+        session_id: target.session_id.clone(),
+        thread_id: target.thread_id.clone(),
+        request_id: request.request_id.clone(),
+        client_request_id: message_id,
+        turn_id: None,
+        owner_client_id: None,
+        state,
+        at_ms: millis(SystemTime::now()),
+        reason,
+    })
+}
+
+/// Where a message to a Codex thread went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Handed {
+    /// Into Codex's queue, with why it has not run yet where that is known.
+    Queued(Option<String>),
+    /// Into a `codex exec resume` started for it.
+    Running,
+}
+
+/// The way a message takes to a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Way {
+    Queue,
+    Exec,
+}
+
+/// The way a message takes: Codex's queue, unless no desktop app is here to
+/// run it (`app`) and nothing holds the thread (`held`), when nobody would
+/// ever take it from the queue.
+pub(super) fn way(app: bool, held: bool) -> Way {
+    if app || held {
+        Way::Queue
+    } else {
+        Way::Exec
+    }
+}
+
+/// Whether the desktop app is here to run what is queued: installed, and
+/// not passed over by the command line chosen alone for Codex.
+fn app_here(route: &QueueRoute) -> bool {
+    desktop_installed(&route.applications) && super::codex_chosen::pinned() != Some(Kind::Cli)
+}
+
+/// Hands `text` to `thread` by [`way`]: queued, and the thread woken in
+/// the desktop app where nothing holds it; or run in `codex exec resume`.
+pub(super) fn hand(
+    runner: &dyn process::ProcessRunner,
     route: &QueueRoute,
     data: &Path,
     thread: &str,
     text: &str,
     message_id: &str,
     timeout: Duration,
-) -> Result<()> {
-    let mut server =
-        process::StdioServer::open(&route.executable, data, &route.environment, timeout)?;
-    let value = server.mutation(
-        "thread/queue/add",
-        serde_json::json!({"threadId":thread,"clientUserMessageId":message_id,
-        "input":[{"type":"text","text":text,"text_elements":[]}]}),
-    )?;
-    server.finish();
-    if value["queuedSubmission"].is_object() {
-        Ok(())
-    } else {
-        Err(Failure::AcceptanceUncertain)
+) -> Result<Handed> {
+    let app = app_here(route);
+    match way(app, thread_open(data, thread)) {
+        Way::Exec => {
+            exec::run_resumed(runner, route, data, thread, text)?;
+            Ok(Handed::Running)
+        }
+        Way::Queue => {
+            queue::enqueue_stdio(route, data, thread, text, message_id, timeout)?;
+            Ok(Handed::Queued(queue::queued_reason(
+                runner, data, thread, app,
+            )))
+        }
     }
 }
 
@@ -224,102 +329,4 @@ pub fn desktop_installed(applications: &[std::path::PathBuf]) -> bool {
                 .iter()
                 .any(|app| folder.join(app).is_dir())
     })
-}
-
-/// Why a message Codex queued has not gone in yet: none while an app has the
-/// thread open, which runs it once idle. Otherwise the desktop app, when
-/// installed, is asked to open the thread so it runs the queue.
-pub(super) fn queued_reason(
-    data: &Path,
-    thread: &str,
-    applications: &[std::path::PathBuf],
-) -> Option<String> {
-    use process::ProcessRunner;
-    if thread_open(data, thread) {
-        return None;
-    }
-    Some(
-        if desktop_installed(applications) {
-            match process::NativeProcessRunner.open(&format!("codex://threads/wake/{thread}")) {
-                Ok(()) => "Woke the thread in the Codex app",
-                Err(_) => "Queued; the Codex app did not open the thread",
-            }
-        } else {
-            "Queued until Codex opens the thread"
-        }
-        .into(),
-    )
-}
-
-/// Desktop's current-turn selector, including canonical history with empty turns.
-pub fn current_desktop_turn(state: &serde_json::Value) -> Result<Option<(String, String)>> {
-    use serde_json::Value;
-    fn current(turns: Vec<&Value>) -> Result<Option<(String, String)>> {
-        for turn in turns.into_iter().rev() {
-            let status = turn["status"]
-                .as_str()
-                .ok_or_else(|| Failure::Protocol("Desktop turn status".into()))?;
-            let id = turn
-                .get("turnId")
-                .filter(|v| !v.is_null())
-                .or_else(|| turn.get("id"));
-            if turn.get("turnId").is_some_and(|v| !v.is_null())
-                || !matches!(status, "completed" | "failed")
-            {
-                let id = id
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| Failure::Protocol("Desktop current turn identity".into()))?;
-                return Ok(Some((id.into(), status.into())));
-            }
-        }
-        Ok(None)
-    }
-    let Some(history) = state
-        .get("turnHistory")
-        .filter(|v| v["kind"] == "canonical")
-    else {
-        let turns = state["turns"]
-            .as_array()
-            .ok_or_else(|| Failure::Protocol("Desktop turns".into()))?;
-        return current(turns.iter().collect());
-    };
-    let islands = history["history"]["islands"]
-        .as_array()
-        .ok_or_else(|| Failure::Protocol("Desktop history islands".into()))?;
-    let entities = history["history"]["entitiesByKey"]
-        .as_object()
-        .ok_or_else(|| Failure::Protocol("Desktop history entities".into()))?;
-    let turns = |island: &Value| -> Result<Vec<&Value>> {
-        island["entries"]
-            .as_array()
-            .ok_or_else(|| Failure::Protocol("Desktop history entries".into()))?
-            .iter()
-            .map(|entry| {
-                let key = entry["value"]
-                    .as_str()
-                    .ok_or_else(|| Failure::Protocol("Desktop history key".into()))?;
-                entities
-                    .get(key)
-                    .ok_or_else(|| Failure::Protocol("Desktop history entity".into()))
-            })
-            .collect()
-    };
-    if let Some(island) = islands
-        .last()
-        .filter(|v| v["newerBoundary"]["status"] == "exhausted")
-    {
-        if let Some(value) = current(turns(island)?)? {
-            return Ok(Some(value));
-        }
-    }
-    current(
-        islands
-            .iter()
-            .map(turns)
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect(),
-    )
 }

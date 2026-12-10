@@ -132,31 +132,47 @@ export function themeFor(light: boolean, lang: Language = "en"): StatsTheme {
     ? {
         light,
         language: lang,
-        ground: "#f5f5f7",
-        text: "#1d1d1f",
-        secondary: "#6e6e73",
-        tertiary: "#8e8e93",
+        // A see-through window on a Mac turns these to the dark look's as
+        // its transparency rises, and one on Windows strengthens them
+        // (global.css); a canvas reads them through `paintable`.
+        ground: "var(--statistics-raised, #f5f5f7)",
+        text: "var(--statistics-text, #1d1d1f)",
+        secondary: "var(--statistics-secondary, #6e6e73)",
+        tertiary: "var(--statistics-tertiary, #8e8e93)",
         card: "#fff",
-        border: "rgba(0,0,0,.06)",
-        divider: "rgba(0,0,0,.08)",
-        track: "rgba(0,0,0,.10)",
-        segment: "rgba(0,0,0,.08)",
-        selected: "#fff",
+        border: "var(--statistics-border, rgba(0,0,0,.06))",
+        divider: "var(--statistics-divider, rgba(0,0,0,.08))",
+        track: "var(--statistics-track, rgba(0,0,0,.10))",
+        segment: "var(--statistics-segment, rgba(0,0,0,.08))",
+        // A see-through window lightens it (global.css).
+        selected: "var(--statistics-selected, #fff)",
       }
     : {
         light,
         language: lang,
         ground: "#282828",
         text: "#f5f5f7",
-        secondary: "#98989d",
-        tertiary: "#6e6e73",
+        // A see-through window on Windows strengthens these (global.css).
+        secondary: "var(--statistics-secondary, #98989d)",
+        tertiary: "var(--statistics-tertiary, #6e6e73)",
         card: "rgba(255,255,255,.05)",
-        border: "rgba(255,255,255,.12)",
-        divider: "rgba(255,255,255,.10)",
-        track: "rgba(255,255,255,.12)",
-        segment: "rgba(255,255,255,.08)",
-        selected: "rgba(255,255,255,.24)",
+        border: "var(--statistics-border, rgba(255,255,255,.12))",
+        divider: "var(--statistics-divider, rgba(255,255,255,.10))",
+        track: "var(--statistics-track, rgba(255,255,255,.12))",
+        segment: "var(--statistics-segment, rgba(255,255,255,.08))",
+        selected: "var(--statistics-selected, rgba(255,255,255,.24))",
       };
+}
+
+/** `color` as a canvas can take it: a `var(--name, fallback)` is read off
+ * `node`'s computed style, or its fallback when unset. */
+export function paintable(color: string, node: Element | null): string {
+  const match = /^var\((--[\w-]+),\s*(.+)\)$/.exec(color);
+  if (!match) return color;
+  const value = node
+    ? getComputedStyle(node).getPropertyValue(match[1]).trim()
+    : "";
+  return value || match[2].trim();
 }
 
 export function dimensionsLabel(

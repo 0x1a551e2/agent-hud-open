@@ -74,36 +74,29 @@ impl Provider {
     pub fn abilities(self) -> Abilities {
         self.abilities_of(Client::Cli)
     }
-    /// The table: a row per client, and two where an agent's clients differ,
-    /// which every place that decides one of these reads.
-    #[rustfmt::skip]
+    /// What the client can do, for one of an agent's clients where they
+    /// differ: read from its brand (`agents::brand`), which every client a
+    /// message goes to has.
     pub fn abilities_of(self, client: Client) -> Abilities {
-        use {Idle::*, Starts::*, Takes::*};
-        let row = |takes, steer, model_per_message, starts, idle| Abilities {
-            takes, steer, model_per_message, starts, idle,
-        };
-        match (self, client) {
-            //                               turn ends  steer  model  starts  idle
-            (Self::Claude, _)            => row(Plugin,   false, false, Agents, Same),
-            (Self::Codex, _)             => row(App,      true,  false, Agents, Same),
-            (Self::Antigravity, _)       => row(App,      false, true,  Agents, Same),
-            (Self::DeepSeek, _)          => row(Plugin,   true,  true,  Agents, Same),
-            (Self::Cursor, _)            => row(StopHook, false, false, Nobody, Nothing),
-            (Self::Trae, _)              => row(StopHook, false, false, Nobody, Nothing),
-            (Self::WorkBuddy, _)         => row(StopHook, false, false, Nobody, Nothing),
-            (Self::ZCode, _)             => row(StopHook, false, false, Nobody, Nothing),
-            (Self::Qoder, Client::Cli)   => row(StopHook, false, false, Nobody, Rewake),
-            (Self::Qoder, Client::Other) => row(StopHook, false, false, Nobody, Nothing),
-            (Self::Kimi, Client::Cli)    => row(StopHook, false, false, Agents, Acp),
-            (Self::Kimi, Client::Other)  => row(StopHook, false, false, Nobody, Nothing),
-            (Self::Pi, _)                => row(Observer, false, false, Person, Same),
-            (Self::OpenCode, _)          => row(Observer, false, false, Person, Same),
-        }
+        let brand = agent_hud_agents::brand::by_id(self.as_str());
+        of_brand(brand.expect("a brand"), client, crate::os::OS)
     }
     /// Whether Agent HUD drives the client's command line over ACP
     /// (`agents::acp::Acp`), into its idle sessions and to start one.
     pub fn over_acp(self) -> bool {
         self.abilities().idle == Idle::Acp
+    }
+    /// Whether Agent HUD reaches the client's sessions through its own KAP
+    /// server (`delivery::kap`), into any idle session and to start one,
+    /// where it has that driver: Kimi Code's desktop app and `kimi web`
+    /// serve the command line's sessions too. Kimi is then never driven over
+    /// ACP.
+    pub fn over_kap(self) -> bool {
+        use agent_hud_agents::brand::{by_id, Means};
+        by_id(self.as_str()).is_some_and(|brand| {
+            let mut ways = brand.engines.iter().flat_map(|engine| engine.ways.iter());
+            ways.any(|way| way.means == Means::Kap)
+        })
     }
     /// Whether the session takes a message through Agent HUD's hook channel:
     /// its own stop hook, or Agent HUD's observer in the client.
@@ -126,6 +119,90 @@ impl Provider {
     pub fn queues_in_channel(self) -> bool {
         self.abilities().takes != Takes::App
     }
+}
+
+/// A brand's abilities as delivery asks for them: for its command line, or
+/// for its other engines (all of them where it has none of that kind).
+fn of_brand(
+    brand: &agent_hud_agents::brand::Brand,
+    client: Client,
+    os: agent_hud_agents::Os,
+) -> Abilities {
+    use agent_hud_agents::brand::{Can, Kind, Means};
+    let cli = |engine: &&agent_hud_agents::brand::Engine| {
+        (engine.kind == Kind::Cli) == (client == Client::Cli)
+    };
+    let mut engines: Vec<_> = brand.engines.iter().filter(cli).collect();
+    if engines.is_empty() {
+        engines = brand.engines.iter().collect();
+    }
+    // How a message goes in is what the client is, on every system: where
+    // its way does not run here (hooks Agent HUD does not put in on
+    // Windows), it takes none here (`targets::hook_supported_on`), and is
+    // not to be taken for a client whose own app takes it.
+    let kind_of = |can: Can| engines.iter().flat_map(|engine| engine.ways(can)).next();
+    let turn_end = kind_of(Can::TurnEnd);
+    let takes = match turn_end.map(|way| way.means) {
+        Some(Means::Plugin) => Takes::Plugin,
+        Some(Means::Hooks) => Takes::StopHook,
+        Some(Means::Observer) => Takes::Observer,
+        _ => Takes::App,
+    };
+    let idle = match (kind_of(Can::Idle), turn_end) {
+        (None, _) => Idle::Nothing,
+        // A hook that waits in the session hands a message over while it is
+        // idle (Qoder's command line), though it is the stop hook's way too.
+        (Some(idle), _) if idle.means == Means::Hooks => Idle::Rewake,
+        (Some(idle), Some(end)) if std::ptr::eq(idle, end) => Idle::Same,
+        // A server of the client's own that opens an idle session: its ACP
+        // server, or Kimi Code's KAP server, which stands before it. Where
+        // the KAP server is not there, only a session proven to be the
+        // command line's is opened, so the other clients' row has none.
+        (Some(idle), _) if idle.means == Means::Acp => Idle::Acp,
+        (Some(idle), _) if idle.means == Means::Kap => match client {
+            Client::Cli => Idle::Acp,
+            Client::Other => Idle::Nothing,
+        },
+        (Some(_), _) => Idle::Same,
+    };
+    Abilities {
+        takes,
+        // A steer goes where any engine takes one. A model goes with a
+        // message only where every engine has a way that takes both:
+        // whichever of them has the session.
+        steer: brand.can_on(Can::Steer, os),
+        model_per_message: brand.engines.iter().all(|engine| {
+            engine
+                .ways(Can::Model)
+                .any(|way| way.runs_on(os) && way.can(Can::TurnEnd))
+        }),
+        // A new session is the brand's, whichever engine starts it; one
+        // that only Kimi Code's KAP server starts is the command line's row.
+        starts: match starts(brand, client, os) {
+            Some(true) => Starts::Person,
+            Some(false) => Starts::Agents,
+            None => Starts::Nobody,
+        },
+        idle,
+    }
+}
+
+/// Whether a way of `brand` starts a session on `os`, and whether it is for
+/// the person alone (`Way::person`); none where no way does.
+fn starts(
+    brand: &agent_hud_agents::brand::Brand,
+    client: Client,
+    os: agent_hud_agents::Os,
+) -> Option<bool> {
+    use agent_hud_agents::brand::{Can, Means};
+    let ways = brand
+        .engines
+        .iter()
+        .flat_map(|engine| engine.ways(Can::Start));
+    let mut ways =
+        ways.filter(|way| way.runs_on(os) && (way.means != Means::Kap || client == Client::Cli));
+    let first = ways.next()?;
+    Some(first.person && ways.all(|way| way.person))
 }
 
 /// Which of an agent's clients a row is for, where they differ. This is
@@ -257,12 +334,32 @@ mod tests {
         }
     }
 
+    /// A client is what it is on every system: where its hooks do not run
+    /// (Windows), Cursor still takes messages through them, and so takes
+    /// none there, rather than reading as one whose own app takes them.
+    #[test]
+    fn a_client_takes_messages_the_same_way_on_every_system() {
+        use agent_hud_agents::{brand::by_id, Os};
+        for os in [Os::MacOs, Os::Linux, Os::Windows] {
+            for id in ["cursor", "trae", "workbuddy", "zcode", "qoder", "kimi"] {
+                let row = of_brand(by_id(id).unwrap(), Client::Cli, os);
+                assert_eq!(row.takes, Takes::StopHook, "{id} on {os:?}");
+            }
+            let qoder = of_brand(by_id("qoder").unwrap(), Client::Cli, os);
+            assert_eq!(qoder.idle, Idle::Rewake, "{os:?}");
+        }
+        assert!(!super::super::targets::takes_messages_on(
+            "cursor",
+            Os::Windows
+        ));
+    }
+
     #[test]
     fn the_table_answers_what_each_client_did_before_it() {
         let hooks = [Cursor, Trae, WorkBuddy, ZCode, Qoder, Kimi, Pi, OpenCode];
         assert_eq!(with(Provider::uses_hook_channel), hooks);
         assert_eq!(with(Provider::uses_observer), [Pi, OpenCode]);
-        assert_eq!(with(Provider::takes_steer), [Codex, DeepSeek]);
+        assert_eq!(with(Provider::takes_steer), [Antigravity, DeepSeek]);
         assert_eq!(
             with(Provider::queues_in_channel),
             [&[Claude, DeepSeek][..], &hooks].concat()
@@ -289,8 +386,9 @@ mod tests {
         use super::{Client::*, Idle, Starts, Takes};
         let was = |provider| match provider {
             Claude => (Takes::Plugin, false, false, Starts::Agents),
-            Codex => (Takes::App, true, false, Starts::Agents),
-            Antigravity => (Takes::App, false, true, Starts::Agents),
+            Codex => (Takes::App, false, false, Starts::Agents),
+            // Its language server takes a message into a turn in progress.
+            Antigravity => (Takes::App, true, true, Starts::Agents),
             DeepSeek => (Takes::Plugin, true, true, Starts::Agents),
             Cursor | Trae | WorkBuddy | ZCode | Qoder | Kimi => {
                 (Takes::StopHook, false, false, Starts::Nobody)
@@ -347,6 +445,7 @@ mod tests {
                 uses,
                 by: &[By::Remote],
                 basis: Basis::Unclear,
+                opened_by: &[],
                 policy: "",
                 about: None,
                 checked: "",
@@ -386,7 +485,7 @@ mod tests {
                 || agent_hud_agents::hooks::hooks_by_id(id).is_some_and(|h| h.rewake.is_some())
         };
         let agents = agent_hud_agents::ALL.iter().map(|agent| agent.id);
-        let split = agent_hud_agents::split::SPLIT.iter().copied().flatten();
+        let split = agent_hud_agents::split::all().flatten();
         let mut waking = Vec::new();
         for id in agents
             .chain(split.map(|client| client.id))

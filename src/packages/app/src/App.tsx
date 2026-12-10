@@ -1,5 +1,5 @@
 import { FormatProvider } from "@agent-hud/ui/format-context";
-import { lazy, useMemo, type ReactNode } from "react";
+import { lazy, Suspense, useMemo, type ReactNode } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import { toast } from "sonner";
@@ -30,6 +30,8 @@ import { SourceMenu } from "./SourceMenu";
 import { StatisticsWindow } from "./StatisticsWindow";
 import { hudEndsLink } from "./lib/hud-ends-link";
 import { hudInspect } from "./lib/hud-inspect";
+import { hudHeld } from "./lib/hud-held";
+import { useHUDGlassService } from "./lib/hud-glass";
 import "./lib/animation-handlers";
 
 // Windows load their own views. Statistics does not need the shader/bot renderer,
@@ -52,10 +54,17 @@ export interface AppProps {
 }
 const PictureView = lazy(() => import("./HUDPicture"));
 const MarkWindow = lazy(() => import("./mark/MarkWindow"));
+const GlassLab = lazy(() => import("./glass-lab/GlassLab"));
 const noFooterActions = (): FooterAction[] => [];
 export default function App(props: AppProps = {}) {
-  if (new URLSearchParams(location.search).get("surface") === "picture")
-    return <PictureView />;
+  const parameters = new URLSearchParams(location.search);
+  if (parameters.get("surface") === "picture") return <PictureView />;
+  if (parameters.get("window") === "glass-lab")
+    return (
+      <Suspense fallback={null}>
+        <GlassLab />
+      </Suspense>
+    );
   return <AppContent {...props} />;
 }
 function AppContent({
@@ -144,16 +153,23 @@ function AppContent({
   };
   const glowHidden = presentation?.glowHidden ?? false;
   const hudVisible = snapshot?.settings.hudVisible !== false;
-  const theme = useWindowTheme(snapshot, store, monitors, surface);
-  // SettingsWindow still takes Chinese or not.
-  const sourceMenu = (
-    <SourceMenu statistics={statistics} hudVisible={hudVisible} act={act} />
+  const { theme, ink } = useWindowTheme(
+    snapshot,
+    store,
+    monitors,
+    surface,
+    statistics,
   );
+  // SettingsWindow still takes Chinese or not.
+  const sourceMenu = <SourceMenu hudVisible={hudVisible} act={act} />;
+  const hudGlass = useHUDGlassService(surface);
   const panelServices: PanelServices = {
     footerActions: surface ? footerActions : undefined,
     sources: snapshot?.sourcePreferences ?? store.sources,
     ends: surface ? hudEndsLink : undefined,
     inspect: surface ? hudInspect : undefined,
+    held: surface ? hudHeld : undefined,
+    glass: hudGlass,
     openSession: async (session) => {
       try {
         await act("open_session", { id: session.id });
@@ -259,12 +275,12 @@ function AppContent({
       <StatisticsWindow
         snapshot={snapshot}
         theme={theme}
+        ink={ink}
         act={act}
         windowActive={windowActive}
         demo={demo}
         error={error}
         refresh={refresh}
-        sourceMenu={sourceMenu}
       />,
     );
   const settingsProps = snapshot

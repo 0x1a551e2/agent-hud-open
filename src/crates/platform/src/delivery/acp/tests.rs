@@ -34,6 +34,7 @@ fn ask(options: Vec<ChoiceKind>) -> PermissionAsk {
         kind: Some("execute".into()),
         input: json!({ "command": "ls -la", "timeout": 30 }),
         options: options.into_iter().map(choice).collect(),
+        call: None,
     }
 }
 
@@ -92,17 +93,14 @@ fn a_card_shows_the_call_and_the_persons_answer_picks_the_agents_option() {
     }
 }
 
-/// Nothing else can answer the request, so its card is in what the HUD is
-/// shown (the core's snapshot) while answering Kimi there is off. Automatic
-/// approval is off with answering, as for any client.
+/// Its card is in what the HUD is shown (the core's snapshot), marked as one
+/// only the HUD can answer; answering in the HUD cannot be turned off.
 #[test]
-fn the_card_is_shown_while_answering_in_the_hud_is_off() {
+fn the_card_is_shown_in_the_hud_whatever_was_saved() {
     let data = tempfile::tempdir().unwrap();
     let mut core = agent_hud_core::AgentHudCore::new(Vec::new(), data.path().join("app"));
-    for (key, value) in [("answerInHud", false), ("autoApprove", true)] {
-        let setting = json!({ "key": key, "value": value });
-        core.request("set_setting", setting).unwrap();
-    }
+    let setting = json!({ "key": "answerInHud", "value": false });
+    core.request("set_setting", setting).unwrap();
     let requests = core.requests();
     let chosen = asked(&requests, ask(all()), Withdrawn::new(|| false), |card| {
         let snapshot = core.request("snapshot", json!({})).unwrap();
@@ -175,15 +173,19 @@ fn an_approved_client_is_allowed_at_once_with_no_card() {
     assert_eq!(chosen.as_deref(), Some("reject_once"));
 }
 
-/// What says a client is driven (`Abilities::acp`) and how it is (its
-/// agent's definition) agree, so a client with one has the other.
+/// A client whose idle sessions are woken over ACP (`Abilities::acp`) has a
+/// definition that is driven on some system. Antigravity's is driven too,
+/// for its starts and for messages to what it started alone: its other
+/// sessions are not the server's, so the table wakes none of its.
 #[test]
-fn every_client_the_table_drives_over_acp_is_defined_and_no_other() {
+fn every_client_the_table_drives_over_acp_is_driven_somewhere_and_antigravity_beside() {
+    let mut beside = Vec::new();
     for provider in Provider::ALL {
-        let defined = defined(provider.as_str());
-        assert_eq!(provider.over_acp(), defined.is_some(), "{provider:?}");
+        let driven = defined(provider.as_str()).is_some_and(|(_, acp)| driven_anywhere(acp));
+        assert!(driven || !provider.over_acp(), "{provider:?}");
+        beside.extend((driven && !provider.over_acp()).then_some(provider));
     }
-    assert!(defined("antigravity").is_none());
+    assert_eq!(beside, [Provider::Antigravity]);
     assert_eq!(name(Provider::Kimi), "Kimi Code CLI");
     assert_eq!(name(Provider::Cursor), "cursor");
 }
@@ -206,16 +208,17 @@ fn a_command_is_what_the_clients_definition_says() {
     );
     assert_eq!(command.in_use.words, ["session", "in use"]);
     assert!(driver.ready(Provider::Kimi));
-    // One without a definition is never driven, whatever is installed.
-    for provider in [Provider::Antigravity, Provider::Cursor] {
-        assert!(driver.command(provider).is_none() && !driver.ready(provider));
-        let refused = driver.start(provider, &fixture.root, "hi");
-        assert!(matches!(refused, Err(AcpError::Unsupported(_))));
-    }
+    // One without a definition never is, whatever is installed.
+    let provider = Provider::Cursor;
+    assert!(driver.command(provider).is_none() && !driver.ready(provider));
+    let refused = driver.start(provider, &fixture.root, "hi", &Default::default());
+    assert!(matches!(refused, Err(AcpError::Unsupported(_))));
 }
 
 /// Who may use it (`agents::access`), apart from how it works.
 mod closed;
+
+mod antigravity;
 
 mod wake {
     use super::super::AcpDriver;
@@ -295,6 +298,9 @@ mod wake {
             operation: Operation::Enqueue,
             expected_turn_id: None,
             model: None,
+            images: Vec::new(),
+            permission: None,
+            reasoning_effort: None,
         }
     }
 
@@ -497,6 +503,7 @@ mod wake {
             reason: None,
             job_id: None,
             handoff_pending: false,
+            permission: None,
         };
         let surface = agent_hud_core::naming::surfaces::Surface::parse("mcp:codex").unwrap();
         for (state, expected) in [("uncertain", false), ("started", true)] {
@@ -888,6 +895,8 @@ mod start {
                 title: None,
                 model: None,
                 reasoning_effort: None,
+                app: None,
+                permission: None,
             })
             .unwrap();
         assert_eq!(receipt.state, "started");
@@ -901,6 +910,88 @@ mod start {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        kimi.stop();
+    }
+
+    /// A Kimi start names its model, thinking level and mode from what Kimi
+    /// offers (its settings and its own modes), set on the session before
+    /// its first prompt; one it does not offer is refused.
+    #[test]
+    fn a_kimi_start_sets_the_model_thinking_and_mode_picked() {
+        let fixture = StartFixture::new();
+        let fake = Fake::new(Offers::default());
+        let kimi = AcpDriver::with_helper(
+            Requests::default(),
+            fake.launcher(),
+            fixture.config(),
+            fixture.root.join("bin/kimi"),
+        );
+        let settings = fixture.home().join(".kimi-code");
+        std::fs::create_dir_all(&settings).unwrap(); // plain directory
+        std::fs::write(
+            settings.join("config.toml"),
+            r#"default_model = "kimi-code/k3"
+
+[models."kimi-code/k3"]
+display_name = "K3"
+support_efforts = [ "low", "high", "max" ]
+default_effort = "high"
+
+[models."kimi-code/fast"]
+display_name = "Fast"
+"#,
+        )
+        .unwrap();
+        let mut starts = fixture
+            .starts()
+            .with_acp(Some(kimi.clone()))
+            .with_access(Access::OPEN);
+        let offers = starts.update_offers(&[]);
+        let offer = offers
+            .iter()
+            .find(|o| o.provider == Provider::Kimi)
+            .cloned();
+        let choices = starts
+            .choices(offer.as_ref(), Provider::Kimi, false)
+            .unwrap();
+        assert_eq!(choices.default.as_deref(), Some("kimi-code/k3"));
+        let names: Vec<_> = choices.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["K3", "Fast"]);
+        let way = &choices.apps[0];
+        assert!(way.model_at_start && way.reasoning_effort_at_start);
+        let modes: Vec<_> = way.permissions.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(modes, ["default", "plan", "auto", "yolo"]);
+        // YOLO asks for nothing: offered last, marked, never the default.
+        assert!(way.permissions.last().unwrap().never_asks);
+        assert_eq!(way.default_permission.as_deref(), Some("default"));
+
+        let request = |permission: &str| StartRequest {
+            provider: Provider::Kimi,
+            request_id: REQUEST.into(),
+            text: "Look at the failing test".into(),
+            folder: String::new(),
+            title: None,
+            model: Some("kimi-code/k3".into()),
+            reasoning_effort: Some("low".into()),
+            app: None,
+            permission: Some(permission.into()),
+        };
+        assert!(matches!(
+            starts.start(request("ask-nobody")),
+            Err(Failure::Unsupported(_))
+        ));
+        let receipt = starts.start(request("plan")).unwrap();
+        assert_eq!(receipt.state, "started");
+        let log = fake.log();
+        let set: Vec<_> = log.iter().filter(|line| line.starts_with("set ")).collect();
+        assert_eq!(
+            set,
+            [
+                "set model kimi-code/k3",
+                "set thinking low",
+                "set mode plan"
+            ]
+        );
         kimi.stop();
     }
 
@@ -933,7 +1024,7 @@ mod start {
                 matches!(refused, Err(Failure::InvalidInput(_))),
                 "{text:?}: {refused:?}"
             );
-            let refused = kimi.start(Provider::Kimi, &fixture.root, text);
+            let refused = kimi.start(Provider::Kimi, &fixture.root, text, &Default::default());
             assert!(refused.is_err(), "{text:?}");
         }
         assert!(fake.log().is_empty(), "{:?}", fake.log());

@@ -53,14 +53,22 @@ impl Messaging {
         // window also start Pi and OpenCode (`Starts::Person`).
         let starts = self
             .starts
-            .offers_by(&all_sessions(host.snapshot), By::Agent)
+            .offers_kept(
+                &all_sessions(host.snapshot),
+                By::Agent,
+                &self.preferences.start_folders,
+            )
             .into_iter()
             .filter(|offer| offer.provider.abilities().starts == Starts::Agents)
             .map(|offer| {
-                (
-                    offer.provider.as_str().to_owned(),
-                    json!({"folders":offer.folders,"withoutFolder":offer.without_folder,"app":offer.app}),
-                )
+                let levels = self.starts.permission_levels(offer.provider);
+                let mut start = json!({"folders":offer.folders,"withoutFolder":offer.without_folder,"app":offer.app});
+                if !levels.is_empty() {
+                    start["permissions"] = json!(levels);
+                    start["defaultPermission"] =
+                        json!(self.starts.default_level(offer.provider));
+                }
+                (offer.provider.as_str().to_owned(), start)
             })
             .collect::<serde_json::Map<_, _>>();
         json!({"sessions":rows,"startFolders":starts,"passLimit":self.preferences.limit,"sendsAs":if self.preferences.as_user {"user"} else {"labelled"}})
@@ -68,9 +76,9 @@ impl Messaging {
 
     /// Whether a message sent with `delivery: steer` would go into a turn of
     /// `id` in progress now: only a client that takes one
-    /// (`Provider::takes_steer`), while a turn runs and waits on nothing, in
-    /// a Codex that has the thread open and whose desktop app (or CLI daemon)
-    /// answers, or a DeepSeek Harness session whose
+    /// (`Provider::takes_steer`), while a turn runs and waits on nothing: an
+    /// Antigravity session while its language server's switch is on, or a
+    /// DeepSeek Harness session whose
     /// plugin checked in and is new enough to take one. Read from the
     /// snapshot, so a send still finds out for itself (a headless Harness,
     /// for one, refuses it then).
@@ -91,15 +99,7 @@ impl Messaging {
             _ => {}
         }
         let open = match provider {
-            Provider::Codex => {
-                if !delivery::codex_thread_open(&self.places.codex_data, id) {
-                    false
-                } else if !self.clients.codex_takes_steer() {
-                    return (false, words::steer_codex_unanswered(language));
-                } else {
-                    true
-                }
-            }
+            Provider::Antigravity => self.clients.antigravity_takes_steer(id),
             _ => {
                 self.preferences.deepseek
                     && loaded.contains(id)
@@ -123,12 +123,20 @@ impl Messaging {
         by: By,
         language: Language,
     ) -> Option<String> {
+        // Another agent's message, wake or start: by the brand's own rule
+        // and what the person chose for it.
+        let between = matches!(what, Use::Messages | Use::Wake | Use::Starts);
+        let agent = agent_hud_platform::brand::agent_of(client);
+        if by == By::Agent && between && !self.preferences.takes_agents(agent) {
+            return Some(words::agents_off(language, client));
+        }
         let asked = Asked {
             by,
             agent: Some(client),
         };
-        delivery::closed(self.clients.access(), Provider::parse(client)?, what, asked)
-            .map(|rule| words::closed(language, rule.basis, what, client))
+        let access = self.clients.access();
+        delivery::closed(access, Provider::parse(client)?, what, asked)
+            .map(|rule| words::closed(language, access.why(rule), what, client))
     }
 
     /// Whether the session takes a message from `by` now, and why not or how.
@@ -144,6 +152,13 @@ impl Messaging {
         if let Some(reason) = self.closed(client, Use::Messages, by, language) {
             return (json!(false), reason);
         }
+        // One engine alone chosen, which cannot take it: as a send says.
+        let engine = rows.0["clientId"].as_str();
+        let chosen =
+            Provider::parse(client).and_then(|p| self.clients.refused_by_choice(p, id, engine));
+        if let Some(why) = chosen {
+            return (json!(false), agent_hud_core::l10n::tr_in(language, why));
+        }
         match client {
             "claude" if !self.preferences.claude => (json!(false), CLAUDE_MESSAGES_OFF.into()),
             "claude" if loaded.contains(id) => (json!(true), words::claude_ready(language)),
@@ -153,6 +168,19 @@ impl Messaging {
             }
             "deepseek" if loaded.contains(id) => (json!(true), words::deepseek_ready(language)),
             "deepseek" => (json!(false), words::deepseek_not_loaded(language)),
+            "antigravity" if self.clients.antigravity_out_of_reach(id) => {
+                (json!(false), words::antigravity_command_line(language))
+            }
+            // One Agent HUD started goes to its agy server, whatever the
+            // language server's switch says.
+            "antigravity" if self.clients.to_server(Provider::Antigravity, id) => {
+                (Value::Null, words::antigravity_started(language))
+            }
+            // On its command line's route only its ACP server can say
+            // whether it started the session.
+            "antigravity" if self.clients.to_started_alone(Provider::Antigravity) => {
+                (Value::Null, words::antigravity_started(language))
+            }
             "antigravity" => (Value::Null, words::antigravity_waits(language)),
             // Pi and OpenCode: Agent HUD's observer in the client takes it.
             _ if Provider::parse(client).is_some_and(Provider::uses_observer) => {
@@ -167,9 +195,22 @@ impl Messaging {
                 let provider = provider(client);
                 let waiting = self.clients.hook_waiting(provider, id);
                 let prompted = wake::prompted(rows.0);
-                let acp = wake::idle_folder(rows.0).is_some()
+                let opens = wake::idle_folder(rows.0).is_some()
                     && self.clients.may_wake(provider, id, &prompted, by);
-                let (reachable, reason) = hook_reachable(client, rows, waiting, acp, language);
+                let over_kap = self.clients.over_kap(provider);
+                let way = opens.then_some(if over_kap { Way::Kap } else { Way::Acp });
+                let (reachable, reason) = hook_reachable(client, rows, waiting, way, language);
+                // Over KAP, what stops it is the route or a Kimi Code that
+                // does not run, whoever asks.
+                if over_kap {
+                    return match self.clients.kap_off(provider) {
+                        Some(off) if reachable.is_null() => {
+                            let off = words::kap_off(language, off);
+                            (reachable, words::acp_off(language, "Kimi Code", &off))
+                        }
+                        _ => (reachable, reason),
+                    };
+                }
                 // Closed to whoever asks, it is not for a proof or the
                 // helper to open: the message waits for the next turn's end.
                 let closed = self.clients.wake_closed(provider, by);
@@ -190,24 +231,8 @@ impl Messaging {
                     _ => (reachable, reason),
                 }
             }
-            // With neither a command line nor the shared daemon, nothing
-            // can queue it, even into a thread an app has open.
-            _ if !self.places.codex_command
-                && !self
-                    .places
-                    .codex_data
-                    .join("app-server-control/app-server-control.sock")
-                    .exists() =>
-            {
-                (json!(false), words::codex_no_command(language))
-            }
-            _ if delivery::codex_thread_open(&self.places.codex_data, id) => {
-                (json!(true), words::codex_open(language))
-            }
-            _ if delivery::codex_desktop_installed(&self.places.applications) => {
-                (json!(true), words::codex_wakes(language))
-            }
-            _ => (Value::Null, words::codex_waits(language)),
+            // Codex.
+            _ => self.codex_reachable(id, language),
         }
     }
 }
@@ -219,11 +244,19 @@ impl Messaging {
 /// session (`waiting`, Qoder CLI's) starts a turn in an idle one, or Agent
 /// HUD itself, which opens an idle session proven to be the command line's
 /// over its ACP server (`acp`, which says it may now; `wake`).
+/// How Agent HUD opens an idle session of a hook client: its KAP server
+/// (Kimi Code) or its ACP server.
+#[derive(Clone, Copy)]
+enum Way {
+    Kap,
+    Acp,
+}
+
 fn hook_reachable(
     client: &str,
     (session, snapshot): (&Value, &Value),
     waiting: bool,
-    acp: bool,
+    way: Option<Way>,
     language: Language,
 ) -> (Value, String) {
     if waiting {
@@ -240,9 +273,13 @@ fn hook_reachable(
     }
     // The state the hooks saw: a client's live status may be off for display.
     let running = session["hooks"]["state"] == "running" || session["state"] == "running";
-    if acp && !running {
-        let name = delivery::acp::name(provider(client));
-        return (json!(true), words::acp_ready(language, name));
+    match way {
+        Some(Way::Kap) if !running => return (json!(true), words::kap_ready(language)),
+        Some(Way::Acp) if !running => {
+            let name = delivery::acp::name(provider(client));
+            return (json!(true), words::acp_ready(language, name));
+        }
+        _ => {}
     }
     let week_ago = chrono::Utc::now() - chrono::Duration::days(7);
     let recent = |row: &Value| {
@@ -281,7 +318,7 @@ mod hook_tests {
             return false;
         }
         let (reachable, reason) =
-            hook_reachable(client, (session, snapshot), false, false, Language::En);
+            hook_reachable(client, (session, snapshot), false, None, Language::En);
         assert_eq!(reachable, json!(false));
         let system = agent_hud_platform::hooks::system_name();
         assert!(reason.contains(system), "{reason}");
@@ -301,28 +338,39 @@ mod hook_tests {
             return;
         }
         assert_eq!(
-            hook_reachable("kimi", (&running, &snapshot), false, false, Language::En).0,
+            hook_reachable("kimi", (&running, &snapshot), false, None, Language::En).0,
             json!(true)
         );
         let (reachable, reason) =
-            hook_reachable("kimi", (&idle, &snapshot), false, false, Language::En);
+            hook_reachable("kimi", (&idle, &snapshot), false, None, Language::En);
         assert_eq!(reachable, Value::Null);
         assert!(reason.contains("next turn"), "{reason}");
         // Where Agent HUD drives Kimi over ACP, it opens the idle session.
-        let (reachable, reason) =
-            hook_reachable("kimi", (&idle, &snapshot), false, true, Language::En);
+        let (reachable, reason) = hook_reachable(
+            "kimi",
+            (&idle, &snapshot),
+            false,
+            Some(Way::Acp),
+            Language::En,
+        );
         assert_eq!(reachable, json!(true));
         assert!(reason.contains("over ACP"), "{reason}");
-        let (_, reason) = hook_reachable("kimi", (&running, &snapshot), false, true, Language::En);
+        let (_, reason) = hook_reachable(
+            "kimi",
+            (&running, &snapshot),
+            false,
+            Some(Way::Acp),
+            Language::En,
+        );
         assert!(reason.contains("current turn ends"), "{reason}");
         let (reachable, reason) =
-            hook_reachable("trae", (&unseen, &snapshot), false, false, Language::En);
+            hook_reachable("trae", (&unseen, &snapshot), false, None, Language::En);
         assert_eq!(reachable, json!(false));
         assert!(reason.contains("TRAE Settings → Hooks"), "{reason}");
         // Another session of the same client proves its hooks run.
         let fresh = json!({"id":"kimi:session_d:main","source":"kimi","state":"idle"});
         assert_eq!(
-            hook_reachable("kimi", (&fresh, &snapshot), false, false, Language::En).0,
+            hook_reachable("kimi", (&fresh, &snapshot), false, None, Language::En).0,
             Value::Null
         );
     }
@@ -334,7 +382,7 @@ mod hook_tests {
             json!({"id":"q1","source":"qoder","state":"idle","hooks":{"at":now,"state":"idle"}});
         let snapshot = json!({"sessions":[idle.clone()]});
         let (reachable, reason) =
-            hook_reachable("qoder", (&idle, &snapshot), true, false, Language::En);
+            hook_reachable("qoder", (&idle, &snapshot), true, None, Language::En);
         assert_eq!(reachable, json!(true));
         assert!(reason.contains("at once"), "{reason}");
         if unsupported_here("qoder", &idle, &snapshot) {
@@ -342,7 +390,7 @@ mod hook_tests {
         }
         // No waiter: it says why, and waits for the session's next turn.
         let (reachable, reason) =
-            hook_reachable("qoder", (&idle, &snapshot), false, false, Language::En);
+            hook_reachable("qoder", (&idle, &snapshot), false, None, Language::En);
         assert_eq!(reachable, Value::Null);
         assert!(reason.contains("interactive"), "{reason}");
         assert!(reason.contains("next turn"), "{reason}");
@@ -384,7 +432,12 @@ mod hook_tests {
                 .iter()
                 .find(|cap| cap.provider == provider)
                 .unwrap();
-            assert_eq!(cap.supported, launches, "{id} capability");
+            // A provider's capability speaks for its own client only: CodeBuddy
+            // shares WorkBuddy's provider but does not yet launch its hooks on
+            // Windows, and a provider's one answer cannot say both.
+            if id == provider.as_str() {
+                assert_eq!(cap.supported, launches, "{id} capability");
+            }
             assert_eq!(
                 features[id].contains(&"talk".to_owned()),
                 launches,
@@ -398,7 +451,7 @@ mod hook_tests {
             });
             let snapshot = json!({"sessions": [running.clone()]});
             let (reachable, _) =
-                hook_reachable(id, (&running, &snapshot), false, false, Language::En);
+                hook_reachable(id, (&running, &snapshot), false, None, Language::En);
             assert_eq!(reachable, json!(launches), "{id} hook_reachable");
         }
         let _ = std::fs::remove_dir_all(&root);

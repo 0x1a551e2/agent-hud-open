@@ -420,6 +420,7 @@ fn ids_no_vendor_prices_and_gateway_routes_stay_unpriced() {
     assert!(model_for("opencode-model:gemini-4-argon#google").is_some());
     assert!(model_for("opencode-model:gemini-4-argon#google-vertex").is_none());
 }
+
 #[test]
 fn openrouter_prices_fill_models_missing_from_catalog() {
     let mut fetched = HashMap::new();
@@ -435,7 +436,11 @@ fn openrouter_prices_fill_models_missing_from_catalog() {
         "anthropic/claude-opus-4.6".into(),
         [5_000_000, 25_000_000, 500_000, 6_250_000],
     );
-    assert!(set_openrouter_prices(fetched));
+    fetched.insert("vendor-a/shared-model".into(), [1_000, 2_000, 500, 1_000]);
+    fetched.insert("vendor-b/shared-model".into(), [3_000, 4_000, 500, 3_000]);
+    let fetched = std::sync::Arc::new(fetched);
+    assert!(set_openrouter_prices(std::sync::Arc::clone(&fetched)));
+    assert!(!set_openrouter_prices(fetched));
     let tokens = PriceTokens {
         tokens_in: 1_000_000,
         tokens_out: 1_000_000,
@@ -455,10 +460,11 @@ fn openrouter_prices_fill_models_missing_from_catalog() {
         cost("antigravity", "claude-opus-4-6-thinking", &tokens),
         Some(30_500_000_000_000)
     );
-    // Gateways without a list still stay unpriced.
+    // Conflicting loose matches stay unpriced, and gateways without a list stay unpriced.
+    assert_eq!(cost("antigravity", "shared-model", &tokens), None);
     assert_eq!(
         cost("opencode", "gemini-4-neon#google-vertex", &tokens),
         None
     );
-    set_openrouter_prices(HashMap::new());
+    set_openrouter_prices(std::sync::Arc::new(HashMap::new()));
 }

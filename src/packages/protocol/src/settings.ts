@@ -83,6 +83,15 @@ export interface SourcePreferences {
 /** `off`: no quota; `official`: only the agent's own app; `full`: also other
  * apps' sign-ins and the vendor's web service. */
 export type QuotaReadingLevel = "off" | "official" | "full";
+/** A step of a reading clock's slider, left to right (agents `pace`). */
+export type QuotaPaceStep =
+  "15s" | "30s" | "1m" | "3m" | "5m" | "15m" | "30m" | "1h" | "manual";
+/** How one clock reads on its own: its step, and whether each reading is
+ * moved later by a random spread. */
+export interface QuotaPace {
+  every: QuotaPaceStep;
+  spread: boolean;
+}
 
 export interface AppSettings {
   /** Live status and completion reminders for every client that has not
@@ -123,8 +132,39 @@ export interface AppSettings {
    * while client hooks are on. */
   optInApprovals?: string[];
   readCopilotQuota?: boolean;
+  /** Allow the Bot's own macOS sign-in for its weekly meter. Off by default. */
+  useGrokBotSignIn?: boolean;
   /** How far each agent's quota may be read, by agent id; one not named reads in full. */
   quotaReading?: Record<string, QuotaReadingLevel>;
+  /** How often each clock reads on its own, by clock id (a provider's id, or
+   * `claude.desktop`, `antigravity.usage`); either field left out keeps its
+   * default. */
+  quotaPace?: Record<string, Partial<QuotaPace>>;
+  /** Which way each agent's quota is read, by the agent's id: "auto", or
+   * one of its ways (`Provider.accountStatus.quotaSources`). */
+  quotaSource?: Record<string, string>;
+  /** The ways a vendor does not allow other programs, which the person
+   * turned on: a switch's id to `true`. Saved by `set_agent_switch` alone. */
+  agentSwitches?: Record<string, boolean>;
+  /** The engine the person chose alone for an agent, by the agent's id; one
+   * not named goes by its own order ("smart"). Saved by `set_agent_engine`
+   * alone. */
+  agentEngines?: Record<string, "desktop" | "ide" | "cli">;
+  /** The names the person gave API profiles and what they merged
+   * (`set_api_profile`). */
+  apiProfiles?: {
+    names?: Record<string, string>;
+    merged?: Record<string, string>;
+  };
+  /** The earlier switch for messages between agents, as it stood: "off"
+   * keeps them off until the person opens them. */
+  agentMessagesEarlier?: "on" | "off" | null;
+  /** Whether an agent's several accounts show apart or as one row, by the
+   * agent's id; apart where unset. */
+  quotaAccounts?: Record<string, "apart" | "merged">;
+  /** The route the person turned on for an agent, by agent id, with the
+   * version of the notice they agreed to; only `set_agent_route` saves it. */
+  agentRoutes?: Record<string, { route: string; notice: number }>;
   /** The relay hosts whose balance may be read with the key the client already sends them. */
   relayReading?: string[];
   /** The owner's prices per million tokens, by model as recorded (`model` or `model#route`). */
@@ -150,10 +190,14 @@ export interface AppSettings {
   agentMessagesReplies?: "never" | "whenNeeded" | "always";
   /** Before agentMessagesReplies: false was "always". Read only when that is unset. */
   agentMessagesRequireReply?: boolean;
-  /** Agents steer on their own to correct a turn in progress; off unless turned on. */
+  /** When an agent's message goes into a DeepSeek Harness or Antigravity turn in progress: only when the user asked the agent to (the default), when the agent judges it corrects that turn's work, or every message while a turn runs. */
+  agentMessagesSteer?: "whenAsked" | "onOwn" | "always";
+  /** Before agentMessagesSteer: true was "onOwn". Read only when that is unset. */
   agentMessagesSteerOnOwn?: boolean;
   /** Passes in a row with no word from the user before agents' messages stop; null for no limit. */
   agentMessagesLimit?: number | null;
+  /** Folders agents may start sessions in beside each client's own, absolute or under ~; only the person adds them. */
+  agentStartFolders?: string[];
   /** Messages may go into Claude Code sessions through Agent HUD's plugin; on unless turned off. */
   claudeMessages?: boolean;
   /** Messages may go into DeepSeek Harness sessions through Agent HUD's plugin; on unless turned off. */

@@ -96,6 +96,7 @@ dependencies = [
  "webkit2gtk",
  "webview2-com",
  "windows",
+ "windows-numerics",
  "windows-registry",
 ]
 
@@ -136,6 +137,7 @@ dependencies = [
  "sha2",
  "tungstenite",
  "uuid",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -143,6 +145,7 @@ dependencies = [
 name = "agent-hud-messaging"
 version = "0.1.0"
 dependencies = [
+ "agent-hud-agents",
  "agent-hud-core",
  "agent-hud-platform",
  "chrono",
@@ -3779,6 +3782,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

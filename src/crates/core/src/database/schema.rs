@@ -19,9 +19,13 @@ fn ensure_column(db: &Connection, table: &str, column: &str, def: &str) -> rusql
 pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
     // A large one-off write (a migration, an import) grows the WAL file, and
     // SQLite keeps that size after checkpointing unless a limit is set.
+    // Keep temporary tables (`meter_selected`, query temp B-trees) in memory
+    // and give the ledger enough page cache to avoid repeated disk I/O.
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
         PRAGMA journal_size_limit=16777216;
+        PRAGMA temp_store=MEMORY;
+        PRAGMA cache_size=-32768;
         CREATE TABLE IF NOT EXISTS ingestion_logs(
             path TEXT PRIMARY KEY,
             payload TEXT NOT NULL,

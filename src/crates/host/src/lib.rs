@@ -16,9 +16,14 @@ mod coordinator;
 mod deepseek_plugin;
 mod demo;
 pub mod extension;
+mod glass_lab;
+#[cfg(target_os = "macos")]
+mod glass_window;
+mod held;
 mod hud;
 mod inspect;
 mod instance;
+mod launch_check;
 mod mcp_clients;
 mod messages;
 mod phones;
@@ -32,6 +37,7 @@ mod system;
 mod tools;
 mod tray;
 mod web_sign_in;
+mod window_caption;
 mod window_events;
 
 use service::Service;
@@ -112,9 +118,14 @@ pub fn run_with_options(
                 backend::cached_snapshot,
                 startup_mode,
                 appearance::window_appearance,
+                window_caption::window_caption,
+                appearance::glass_available,
+                glass_lab::glass_lab_apply,
+                glass_lab::open_glass_lab,
                 requests::presentation_request,
                 mcp_clients::native_mcp_clients,
                 claude_plugin::native_claude_plugin,
+                launch_check::native_launch_check,
                 deepseek_plugin::native_deepseek_plugin,
                 picture::picture_payload,
                 picture::picture_complete,
@@ -126,9 +137,11 @@ pub fn run_with_options(
                 hud::hud_geometry,
                 hud::hud_report_regions,
                 hud::hud_set_depth,
+                hud::hud_glass,
                 hud::hud_drag_start,
                 hud::hud_text_focus,
                 inspect::inspect_request,
+                held::held_request,
                 auxiliary::hud_show_main,
                 auxiliary::quit_app,
                 auxiliary::open_statistics,
@@ -154,6 +167,7 @@ pub fn run_with_options(
         })
         .setup(move |app| {
             appearance::open_initial(app.handle(), initial_window.as_ref())?;
+            glass_lab::open_if_asked(app.handle());
             // Hear about the system's shutdown before any background reading
             // starts. Without it the app still runs; helpers just are not held
             // back while Windows ends the session.
@@ -162,6 +176,7 @@ pub fn run_with_options(
             }
             app.manage(system::System::new(app.config().identifier.clone()));
             app.manage(mcp_clients::Clients::default());
+            app.manage(launch_check::LaunchCheck::default());
             app.manage(claude_plugin::ClaudePlugin::new(
                 extension
                     .as_ref()
@@ -219,6 +234,10 @@ pub fn run_with_options(
                         eprintln!("Agent HUD client hooks: {error}");
                     }
                 }
+                // The PATH the person's shell has now, which an app started
+                // from the Dock or at login lacks: read once, off the launch
+                // path, for every later lookup of a client's command line.
+                std::thread::spawn(agent_hud_runtime::refresh_installs);
                 let launch_at_login = runtime.launch_at_login_enabled();
                 let data = agent_hud_runtime::local_tools_directory()?;
                 let service = Service::start(
@@ -233,6 +252,9 @@ pub fn run_with_options(
                 }
                 app.manage(service);
             }
+            // Once the hooks are in and the service answers: what is in each
+            // agent, adding what is missing.
+            launch_check::run(app.handle());
             inspect::install(app.handle(), app.state::<AppState>().demo)?;
             app.manage(hud::HudWindows::default());
             app.manage(auxiliary::AuxiliaryWindows::default());

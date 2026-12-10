@@ -47,7 +47,7 @@ const FIELDS: &[Field] = &[
         name: "simpleSize",
         stored: "simpleSize",
         modes: &["simple"],
-        range: Some((20., 60.)),
+        range: Some((12., 60.)),
     },
     Field {
         name: "simpleGap",
@@ -89,6 +89,24 @@ const FIELDS: &[Field] = &[
         name: "transparency",
         stored: "solidTransparency",
         modes: ALL,
+        range: Some((0., 1.)),
+    },
+    Field {
+        name: "clearGlass",
+        stored: "clearGlass",
+        modes: ALL,
+        range: None,
+    },
+    Field {
+        name: "mergeBubbles",
+        stored: "mergesBubbles",
+        modes: &["notch"],
+        range: None,
+    },
+    Field {
+        name: "dockTransparency",
+        stored: "dockTransparency",
+        modes: &["simple"],
         range: Some((0., 1.)),
     },
 ];

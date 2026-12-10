@@ -55,12 +55,6 @@ pub fn steer_closed(language: Language, client: &str) -> String {
         &[("client", &super::client(client))],
     )
 }
-/// A Codex session open in an app that answers no steer: the current Codex
-/// desktop app no longer listens where a steer goes (#178). Said in
-/// list_sessions and when a steer is refused.
-pub fn steer_codex_unanswered(language: Language) -> String {
-    tr_in(language, "This Codex app does not take a steer, so nothing goes into the turn in progress. Send it with delivery queue to have it taken as the next turn.")
-}
 /// A session waiting on an approval or a question reads no steer until it
 /// is answered.
 pub fn steer_waiting(language: Language) -> String {
@@ -73,4 +67,19 @@ pub fn steer_reply(language: Language) -> String {
         language,
         "A reply takes no delivery steer, so nothing was sent. Send it again without it: Agent HUD puts a reply into its sender's turn by itself while that turn waits for it.",
     )
+}
+/// A steer for a Codex turn, which only the program that has the session
+/// open takes.
+pub fn steer_elsewhere(
+    language: Language,
+    holding: &agent_hud_platform::delivery::Holding,
+) -> String {
+    use agent_hud_platform::delivery::Holding;
+    match holding {
+        Holding::Elsewhere(Some(app)) => fill(
+            &tr_in(language, "{{app}} has this Codex session open, not Agent HUD, so nothing was sent: its turn can only be steered or stopped in {{app}}. Send it with delivery queue to have it go in once that turn ends."),
+            &[("app", app)],
+        ),
+        _ => tr_in(language, "Agent HUD can't put words into a Codex turn in progress, so nothing was sent: it can only be steered or stopped in the program that has the session open. Send it with delivery queue to have it go in once that turn ends."),
+    }
 }

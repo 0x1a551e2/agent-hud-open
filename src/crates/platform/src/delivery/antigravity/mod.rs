@@ -1,15 +1,22 @@
 //! Antigravity sessions take messages and start new cascades through the
 //! running local Antigravity language server (`crate::clients::antigravity::service`),
 //! or fall back to the `agy` CLI when starting a session with no language server running.
+//!
+//! Every write goes to one service, once: a message or an interrupt to the
+//! one that opened the conversation, a start to one chosen before it. A
+//! write that left without a confirmed answer is uncertain and never sent
+//! again, as another service, or the same one, may already have taken it.
 use super::*;
+use crate::clients::antigravity::service::{message_session, MessageError, Unanswered};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 mod cascade_config;
+mod command_line;
 mod model_list;
 mod picker;
 pub(super) use model_list::models;
-// On Windows, sends target the owning service and starts pick a desktop service.
+// The systems differ in the service a start picks.
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod transport;
@@ -43,10 +50,13 @@ impl AntigravityTransport for NativeAntigravityTransport {
         if !valid_uuid(cascade_id) {
             return Err(Failure::InvalidInput("Antigravity session identity".into()));
         }
+        if command_line::only_its(cascade_id) {
+            return Err(Failure::Unsupported(command_line::WHY.into()));
+        }
         let message_id = format!("agent-hud:{}", request.request_id);
         match request.operation {
             Operation::Interrupt => {
-                transport::interrupt(cascade_id)?;
+                interrupt(cascade_id)?;
                 Ok(Receipt {
                     provider: Provider::Antigravity,
                     session_id: target.session_id.clone(),
@@ -76,7 +86,7 @@ impl AntigravityTransport for NativeAntigravityTransport {
                     Operation::Interrupt => unreachable!(),
                 };
                 // Says why, when the message went in the default model.
-                let note = transport::send(
+                let note = send(
                     cascade_id,
                     &request.text,
                     strategy,
@@ -106,6 +116,12 @@ impl AntigravityTransport for NativeAntigravityTransport {
 /// `Antigravity IDE.exe` on Windows.
 pub fn desktop_installed(applications: &[PathBuf]) -> bool {
     super::starts::desktop_in(applications, Provider::Antigravity)
+}
+
+/// Whether the HUD's session `session_id` is a conversation of the command
+/// line's alone, which the language server does not have.
+pub(super) fn of_command_line(session_id: &str) -> bool {
+    command_line::only_its(super::antigravity_cascade_id(session_id))
 }
 
 /// `GEMINI_CLI_HOME`, else `~/.gemini`: where Antigravity keeps its folders.
@@ -160,6 +176,7 @@ fn start_on(
         reason: sent.err().map(|e| e.to_string()),
         job_id: None,
         handoff_pending: false,
+        permission: None,
     })
 }
 
@@ -251,15 +268,68 @@ fn metadata() -> Value {
     })
 }
 
-fn call(method: &str, body: Value) -> Result<Value> {
-    crate::clients::antigravity::service::call(method, &body).map_err(|error| {
-        if error.contains("no running Antigravity service") {
-            Failure::Unavailable(error)
-        } else {
-            Failure::Rejected(error)
-        }
+/// A start on the one service `ask` reaches: the conversation, then its
+/// first message. Neither is tried again on another service.
+fn start_with_endpoint(
+    body: Value,
+    request: &StartRequest,
+    mut ask: impl FnMut(&str, &Value) -> std::result::Result<Value, Unanswered>,
+) -> Result<StartReceipt> {
+    start_on(body, request, |method, params| {
+        ask(method, &params).map_err(unanswered)
     })
 }
+
+/// Only a request that never left says the service is unavailable, which is
+/// what lets a start fall back to the command line. A missing response does
+/// not prove a write failed.
+fn unanswered(unanswered: Unanswered) -> Failure {
+    match unanswered {
+        Unanswered::NotSent(why) => Failure::Unavailable(why),
+        Unanswered::Refused(why) => Failure::Rejected(why),
+        Unanswered::Unconfirmed(_) => Failure::AcceptanceUncertain,
+    }
+}
+
+fn interrupt(cascade_id: &str) -> Result<()> {
+    let session = message_session(cascade_id).map_err(message_error)?;
+    session.interrupt().map_err(message_error)?;
+    Ok(())
+}
+
+/// Read a model configuration from the same verified owner that will receive
+/// the message, and never retry an uncertain write on another service. A
+/// configuration that cannot be read never stops the message: the note says
+/// why it went in the default model.
+fn send(
+    cascade_id: &str,
+    text: &str,
+    strategy: &str,
+    model: Option<&str>,
+) -> Result<Option<String>> {
+    let session = message_session(cascade_id).map_err(message_error)?;
+    let (config, note) = cascade_config::choose(
+        cascade_config::latest_turn_config(cascade_id, |method, body| session.read(method, &body)),
+        model.map(str::to_owned).or_else(picker::picked),
+        || session.user_status().ok(),
+    );
+    session
+        .send(&message_body(cascade_id, text, strategy, config))
+        .map_err(message_error)?;
+    Ok(note)
+}
+
+fn message_error(error: MessageError) -> Failure {
+    match error {
+        MessageError::Unavailable(reason) => Failure::Unavailable(reason),
+        MessageError::Invalid(reason) => Failure::InvalidInput(reason),
+        MessageError::Refused(reason) => Failure::Rejected(reason),
+        MessageError::Uncertain => Failure::AcceptanceUncertain,
+    }
+}
+
+#[cfg(test)]
+mod single_send_tests;
 
 #[cfg(test)]
 mod project_start_tests {

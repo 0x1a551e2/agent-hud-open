@@ -8,6 +8,7 @@
 //! Program Files (`D:\ChatGPT\app`) is found too. Neither runs a shell or a
 //! script, so discovery and Settings stay quick. Codex's Store package has
 //! no shortcut; `codex.rs` adds it.
+mod deepseek;
 mod link;
 mod package;
 mod running;
@@ -20,6 +21,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub(super) use deepseek::{open_deepseek, registered_deepseek};
 pub(super) use link::open_unregistered as open_unregistered_link;
 pub(super) use link::scheme_registered;
 pub(super) use window::allow_foreground;
@@ -35,7 +37,8 @@ const BROWSERS: &[&str] = &["msedge.exe", "chrome.exe", "firefox.exe", "brave.ex
 fn programs(bundle_id: &str) -> &'static [&'static str] {
     match bundle_id {
         CODEX => &["Codex.exe", "ChatGPT.exe"],
-        DEEPSEEK => &["DeepSeek Harness.exe"],
+        // DSH NEXT is Harness's newer build under its own name (2.x).
+        DEEPSEEK => &["DeepSeek Harness.exe", "DSH NEXT.exe"],
         CLAUDE => &["Claude.exe"],
         ANTIGRAVITY => &["Antigravity.exe", "Antigravity IDE.exe"],
         "com.exafunction.windsurf" => &["Windsurf.exe"],
@@ -135,9 +138,14 @@ pub(super) fn installed_in(home: &Path, env: &Environment, bundle_id: &str) -> V
         }
         DEEPSEEK => {
             for base in &bases {
-                let path = base.join("DeepSeek Harness").join("DeepSeek Harness.exe");
-                if path.is_file() {
-                    found.push(path);
+                for (folder, exe) in [
+                    ("DeepSeek Harness", "DeepSeek Harness.exe"),
+                    ("DSH NEXT", "DSH NEXT.exe"),
+                ] {
+                    let path = base.join(folder).join(exe);
+                    if path.is_file() {
+                        found.push(path);
+                    }
                 }
             }
         }
@@ -218,39 +226,6 @@ fn running_pids(names: &[&str]) -> Vec<u32> {
         .into_iter()
         .map(|(pid, _)| pid)
         .collect()
-}
-
-fn deepseek_executable() -> Option<PathBuf> {
-    if let Some(found) = found_executable(DEEPSEEK) {
-        return Some(found);
-    }
-    let home = super::home_dir().ok()?;
-    let env: Environment = std::env::vars().collect();
-    installed_in(&home, &env, DEEPSEEK)
-        .into_iter()
-        .find(|path| path.is_file())
-}
-
-/// Whether DeepSeek Harness is here without a registered `dsh://`: its
-/// desktop app runs or is installed, or a browser window shows it.
-pub(crate) fn registered_deepseek() -> bool {
-    !running::processes(programs(DEEPSEEK)).is_empty()
-        || deepseek_executable().is_some()
-        || window::with_title_containing(&running_pids(BROWSERS), "DeepSeek Harness").is_some()
-}
-
-/// Brings DeepSeek Harness or a browser window showing DeepSeek Harness Web
-/// forward on Windows, launching DeepSeek Harness if available.
-pub(crate) fn open_deepseek() -> bool {
-    let desktop = running::processes(programs(DEEPSEEK));
-    if !desktop.is_empty() {
-        return surface(&desktop);
-    }
-    let browser_pids = running_pids(BROWSERS);
-    if let Some(window) = window::with_title_containing(&browser_pids, "DeepSeek Harness") {
-        return window::bring_forward(window);
-    }
-    deepseek_executable().is_some_and(|program| start(&program, None))
 }
 
 /// Brings a running app's window in front without starting anything: false
@@ -343,6 +318,7 @@ mod tests {
         let antigravity = touch(local.join("Programs/antigravity/Antigravity.exe"));
         let antigravity_ide = touch(local.join("Programs/Antigravity IDE/Antigravity IDE.exe"));
         let deepseek = touch(local.join("Programs/DeepSeek Harness/DeepSeek Harness.exe"));
+        let deepseek_next = touch(pf.join("DSH NEXT/DSH NEXT.exe"));
 
         let claude_found = installed_in(&home, &env, CLAUDE);
         assert!(claude_found.contains(&claude_squirrel), "{claude_found:?}");
@@ -351,6 +327,9 @@ mod tests {
             installed_in(&home, &env, ANTIGRAVITY),
             vec![antigravity, antigravity_ide]
         );
-        assert_eq!(installed_in(&home, &env, DEEPSEEK), vec![deepseek]);
+        assert_eq!(
+            installed_in(&home, &env, DEEPSEEK),
+            vec![deepseek, deepseek_next]
+        );
     }
 }

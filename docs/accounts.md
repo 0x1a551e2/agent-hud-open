@@ -13,7 +13,7 @@ The implementation follows the original Swift account readers:
 | Codex        | Installed Codex, its current home and selected additional homes; each home's newest session logs (`sessions/YYYY/MM/DD`), whose header names the ChatGPT account (`creator_account_id`) | `initialize`, `account/rateLimits/read`, `account/read`, no turn; beside it, the rate limits each account's latest call recorded (`token_count`), as of that call: they stand in when the engine has no sign-in (the Codex desktop app, now the ChatGPT app, signs its engine in with its own ChatGPT session and keeps no `auth.json`), and add an account the engine is not signed in to, named by the client it was used in |
 | Pi / ChatGPT | Existing, unexpired Pi OAuth home                   | Official ChatGPT usage endpoint; no OAuth flow or credential rewrite |
 | Cursor       | Read-only Cursor account SQLite database; a sealed sign-in (`cursor-safe-storage:v1:`) opens with Cursor's "Cursor Safe Storage" keychain item, which macOS asks about once (Electron files it under "Cursor Key", older builds under "Cursor") | Current usage-summary endpoint and billing-cycle reset; for an account merged into SuperGrok (plan `super`), or when the summary is refused, the period Cursor itself shows (`DashboardService/GetCurrentPeriodUsage`): its percentages where it reports them (a merged plan), else the cents spent of each limit (a plan metered in dollars), as Cursor's usage bar works them out; a meter with neither is not shown |
-| Grok Bot     | The Bot's cache (`sand-client-persistence`), and Cursor's sign-in when it is the Bot's account | The Bot's weekly meter (`GetSandUsageStatus`) with Cursor's sign-in to the same account, which also names the account; else the Bot's cache. A server that misses an answer is a passing failure, so the last reading stays rather than an older cache; any other server failure falls back to the cache. Each bot's daily tokens from `GetDailySpendByCategory`, none for a merged account |
+| Grok Bot     | The Bot's cache (`sand-client-persistence`), a matching Cursor sign-in or, with permission on macOS, the Bot's own sign-in | Weekly quota from `GetSandUsageStatus`. A matching Cursor sign-in also supplies the account name and optional period spend. Daily tokens still require Cursor's sign-in and are skipped for a merged account. |
 | DeepSeek     | Harness settings and versioned credential reference; the key Claude Code (`ANTHROPIC_BASE_URL`) or Codex (`[model_providers.*]` `base_url`) sends to `api.deepseek.com`, and the API key of Pi's `deepseek` provider in `auth.json`, or of a Pi provider whose `models.json` `baseUrl` is on that host (Open #64) | Official API balance endpoint and response currency; each client's own key is its own balance, labelled with the clients that send it, and a key Harness shares with them is read once |
 | Kimi, GLM, OpenCode Go | Keys other clients hold: the environment, Claude Code's settings files (as for relays below), OpenCode, Pi, Kimi Code, WorkBuddy | Each plan's own usage endpoint |
 | MiniMax      | Plan keys other clients send to MiniMax's own API: `MINIMAX_CODING_API_KEY`, `MINIMAX_API_KEY`, Pi's `MINIMAX_CN_API_KEY`, Claude Code's `ANTHROPIC_BASE_URL`, Codex's `[model_providers.*]`, OpenCode's and Pi's sign-ins; pay-as-you-go keys (`sk-api-`) are left out | `GET /v1/token_plan/remains` on the key's platform (`www.minimax.io`, or `www.minimax.cn` for China), else the older Coding Plan `/v1/api/openplatform/coding_plan/remains`; a key no client places on a platform is tried on the other when the first refuses it. Each model family's 5-hour and weekly windows; prompts used of the total where the plan counts them; a key with no active plan (status 2062) shows nothing, with a notice, rather than a failed reading |
@@ -21,7 +21,7 @@ The implementation follows the original Swift account readers:
 | Grok CLI     | The CLI's own xAI sign-in (`auth.json` in `GROK_HOME`, else `~/.grok`), never refreshed or rewritten; an expired one keeps the last credits until the CLI runs again (it renews its token on every run), and only a missing or refused sign-in counts as signed out | The CLI's billing endpoint (`cli-chat-proxy.grok.com/v1/billing?format=credits`): the share of the period's credits used, on-demand credits of their cap when reported, the plan from `/v1/settings` |
 | Copilot      | Once Copilot quota reading is on: the GitHub CLI's sign-in (environment, credential store, `hosts.yml`), then the one GitHub's Copilot clients keep (`github-copilot/apps.json`, older `hosts.json`); a token GitHub refuses gives way to the next | `copilot_internal/user`; premium requests beyond the plan as an estimated overage in US dollars (US$0.04 each, GitHub's published price) |
 | Hermes / Nous Portal | Hermes's own Nous Portal sign-in (`auth.json` in `HERMES_HOME`, else `~/.hermes`: `providers.nous`, else the credential pool; else `shared/nous_auth.json`), never refreshed or rewritten, since Nous rotates its refresh tokens and a reused one signs Hermes out; an expired access token is never sent: the reading is transient, so the last credits stay as they were for 10 minutes and then show stale with the reason that Hermes renews its Nous Portal sign-in the next time it runs and the credits update then; no Nous sign-in shows nothing | `GET /api/oauth/account` on the stored portal only when it is `https` on `nousresearch.com` or a subdomain, else `portal.nousresearch.com`: the month's subscription credits used of the grant (resetting at the period end), the top-up credits in US dollars, the plan; a refused token is a sign-out |
-| Antigravity  | Connected CLI status-line reports. Closed (`agents::access`): running language servers, `agy -p "/usage"` and the CLI's saved sign-in | Identified quota callbacks |
+| Antigravity  | Connected CLI status-line reports. Off until the person turns on a route (`agents::access`): on `agy`, with no report, `agy -p "/usage"` when they refresh; on the language server's, running language servers. The CLI's saved sign-in is never read | Identified quota callbacks |
 | Factory Droid | A Factory API key only: `FACTORY_API_KEY` in the environment, else in `~/.factory/.env` (CodexBar's place for it); Droid's own sign-in and the web app's cookies are never read. No key leaves a notice, not a sign-out; a key Factory refuses (401/403) is signed out | `GET api.factory.ai/api/billing/limits`, as the CLI's `/usage` does: the share used of the five-hour, weekly and monthly windows of the Standard pool and, where reported, the Droid Core pool (a positive `secondsRemaining` sets the reset, else a future `windowEnd`; a window whose end passed reads as reset), and the extra usage balance in US dollars. A plan with no windows there shows a notice. Shapes follow CodexBar's Factory probe (MIT) |
 | Cline (ClinePass) | Cline's own sign-in in `providers.json` (`providers.cline.settings`, under `CLINE_DATA_DIR`, else `CLINE_DIR`/`~/.cline` `data/settings`): its browser sign-in's access token, sent as `workos:<token>`, else a saved API key, else `CLINE_API_KEY`; never refreshed or rewritten. An expired token keeps the last reading until Cline runs again; a 401 is a sign-out, a 403 or 404 an account with no plan to read | `api.cline.bot/api/v1/users/me/plan/usage-limits`: the 5-hour, weekly and monthly share used and their resets |
 | Qoder, Qoder CN, QoderWork | Separate providers (`qoder`, `qoder-cn`, `qoder-work`). Each reads its own local desktop `auth.v1.dat` (`com.qoder.app.stable`, `com.qoder.cn.stable`, `com.qoder.work.stable`) or IDE `User/globalStorage/state.vscdb` (`secret://aicoding.auth.{userInfo,userPlan,creditUsage}`) in read-only mode, never calling `/api/v1/deviceToken/refresh`; `qoder` and `qoder-cn` also accept a sign-in on `qoder.com` or `qoder.com.cn` in Agent HUD's window as fallback | `GET {openapi}/sash/api/v2/me/usage` (`openapi.qoder.sh`, `openapi.qoder.com.cn`, or `dedicatedOpenapi` from `app.json`) with cached `creditUsage` fallback when the local token is refused; a Teams organization package (`orgResourcePackage`) in the same answer is its own `:org-credits` row beside `:credits`, and one marked unavailable is noted only when no personal credits show; web sign-in fallback reads `GET /api/v2/me/usages/big_model_credits` |
@@ -29,7 +29,7 @@ The implementation follows the original Swift account readers:
 | CodeBuddy, CodeBuddy CN | Separate providers (`codebuddy`, `codebuddy-cn`). Each reads its own IDE `User/globalStorage/state.vscdb` (`secret://...planning-genie.new.accessToken` or `accessTokencn`) in read-only mode | `/v2/plugin/accounts` for enterprise profile when needed, `POST /v2/billing/meter/get-enterprise-user-usage` for enterprise accounts, and `POST /v2/billing/meter/get-user-resource` (`Response.Data.Accounts`) on `www.codebuddy.ai` (`codebuddy`) or `www.codebuddy.cn` (`codebuddy-cn`) |
 | TRAE, TRAE CN | Separate providers (`trae`, `trae-cn`). Each reads its own `User/globalStorage/storage.json` (`iCubeAuthInfo`, plain or `ByteCrypto` AES-128-CBC) in read-only mode without ever calling `ExchangeToken`; else a sign-in on `www.trae.ai` (`trae`) or `www.trae.cn` (`trae-cn`) in Agent HUD's window | Local sign-ins ask `POST /trae/api/v{1,2}/pay/ide_user_ent_usage` (falling back to `user_current_entitlement_list`) on the account's region host (`growsg-normal.trae.ai` / `ug-normal.trae.ai`, `us.trae.ai`, `myvu.trae.ai`, or `api.trae.cn`), enriched by `ide_user_pay_status`; web sign-ins trade the session via `GetUserToken` and ask `user_current_entitlement_list` |
 | ZCode        | Read-only `~/.zcode/v2/credentials.json` (`ZCODE_DATA_BASE_DIR` or `setting.json` `dataBaseDir`), decrypting `enc:v1:` AES-256-GCM credentials (`zcodejwttoken` and `oauth:*:user_info`) in memory | `GET https://zcode.z.ai/api/v1/zcode-plan/billing/balance?app_version=<version>` (reading the installed `ZCode.app` bundle version on macOS so newer plans and team subscriptions resolve properly): remaining credits and cycle quota |
-| MiniMax Code | Separate provider (`minimax-code`, distinct from the API-key `minimax` Coding Plan). Read-only `~/.minimax/auth/<env>/<region>/mcode-public/auth.json` and `auth-state.json` (`MINIMAX_DATA_DIR` / `MAVIS_DATA_DIR`), never calling `/oauth2/token` | `GET /v1/api/user/info`, `POST /matrix/api/v1/user/get_user_extra_info`, and `POST /matrix/api/v1/commerce/get_membership_info` on `agent.minimax.cn` (or `agent.minimax.io` for global sign-ins): plan tier and credit balance |
+| MiniMax Code | Separate provider (`minimax-code`, distinct from the API-key `minimax` Coding Plan). Read-only `~/.minimax/auth/<env>/<region>/mcode-public/auth.json` and `auth-state.json` (`MINIMAX_DATA_DIR` / `MAVIS_DATA_DIR`), never calling `/oauth2/token` | `GET /backend/account/token_plan/remains_percent` on `api.minimaxi.com` (or `api.minimax.io` for global sign-ins), the endpoint MiniMax Code's own usage panel reads: the plan's 5-hour and weekly windows, parsed as the `minimax` reader's `model_remains` (a window MiniMax does not limit, status 3, gets no row). Then `GET /v1/api/user/info`, `POST /matrix/api/v1/user/get_user_extra_info`, and `POST /matrix/api/v1/commerce/get_membership_info` on `agent.minimax.cn` (or `agent.minimax.io`): name, plan tier and credit balance. Once the windows are read these three only add to them, and any that fails is left out; without a plan, they are the reading |
 
 Each provider states its own facts in its folder under `src/crates/agents/src/`
 (`agents::account::Provider`, listed in `agents::ACCOUNTS`): how it is read,
@@ -85,6 +85,24 @@ from that service's process. External account requests retain normal TLS checks.
 The default native launch reads real accounts. Explicit `--demo` skips the real
 runtime and all account jobs. Closing Settings or opening a second HUD does not
 start another account reader.
+
+## Grok Bot weekly quota
+
+Without a matching Cursor sign-in, the Bot's local reading can expire after a
+day with the app closed. On macOS, turn on **Use Grok Bot's sign-in** in Grok
+Bot's quota settings to check the weekly meter while the Bot is closed. It is
+off by default and only works with quota reading set to **Everything**.
+
+The reader checks the active personal account in `sand-secrets.json` against
+the Bot's account slot. The macOS Keychain may ask to unlock **Grok Bot Safe
+Storage**. The reader uses the existing access token only for
+`GetSandUsageStatus` at `api2.cursor.sh`. It never opens a refresh token,
+renews the session, writes credentials or substitutes Grok CLI usage.
+
+If permission is denied or the token expires, the usual cache rules apply.
+After a Keychain refusal, restart Agent HUD to let macOS ask again. A valid
+cache retains its original observation time. A temporary server failure
+keeps the last reading and respects the server's retry delay.
 
 ## Web sign-in
 
@@ -180,8 +198,9 @@ Antigravity's language servers say which app runs them (their data folder,
 else where they are installed), and its CLI's reports count as the CLI.
 While the CLI is not running, the account its saved sign-in names counts as
 the CLI's too: only the email in `antigravity-cli/antigravity-oauth-token`
-(`id_token_email`), never its tokens. Both are closed for now (Antigravity
-accounts, below), so only the CLI's reports count.
+(`id_token_email`), never its tokens. That file is closed for good, and the
+language servers are read only on their own route (Antigravity accounts,
+below).
 Cursor and Grok Bot each check whether the other is signed in to their
 account (Grok Bot's slot names Cursor's user): xAI merges a Cursor account
 into SuperGrok, and then one account serves both. Saving a changed
@@ -259,24 +278,53 @@ until the CLI supplies a new report. Cached reports expire after 30 days;
 disconnecting a configuration removes its readings from the selected sources.
 Unknown percentages remain unavailable.
 
-The status line is all Agent HUD reads for now: the routes below are closed
-(`agents::access`, Open #214), and their code and tests stay. Without a
-report there is no Antigravity quota, and the notice says to connect the CLI;
-on Windows, where the callback cannot be installed, it says the quota can't
-be read there.
+Anything more needs one of Antigravity's two routes, off by default, which the
+person turns on in Settings → Agents → Antigravity → Route after reading its
+notice ("What Agent HUD has closed" in [agent-messages.md](agent-messages.md),
+Open #214). With none on, a computer with no status-line report, such as
+Windows, shows no Antigravity quota, and the notice says how to see it.
+Changing the route drops what the other one read, with a reading in progress,
+and reads again.
 
-Every readable running Antigravity language server would also contribute its
-email/team account. Identified CLI weekly and five-hour windows take precedence
+**On the `agy` route** (recommended), the language servers are never looked
+for. `/usage` starts `agy`'s own server, and from 1.5.17 on an `agy` that
+starts can resume conversations another one is running
+([antigravity-cli 1884](https://github.com/google-antigravity/antigravity-cli/issues/1884)),
+which the route's notice says.
+
+With no status-line report, as on Windows, where the callback cannot be
+installed, Agent HUD runs the installed CLI's `agy -p "/usage"
+--output-format json`. It takes no model turn and names no account, so its
+reading is labeled **Antigravity CLI**; automatic updates are disabled for the
+short-lived query. Each run makes Antigravity refresh the quota on its servers
+and [Google advises against polling it](https://github.com/google-antigravity/antigravity-cli/issues/2053#issuecomment-7276575602),
+so it is never on the account schedule. It runs only when the person refreshes (the
+panel, the menu, Settings; `antigravity/usage.rs`), not when Agent HUD starts
+or the route is turned on. The last reading is kept
+in Agent HUD's data folder (`antigravity-usage.json`) and shown at its own
+time: stale after five minutes, as a report is, and gone after 30 days. A run
+that failed is shown with its reason until the next one. `host.occasion()`
+tells a reader which of these a reading is: only `AccountService::refresh`
+makes it `Asked`, not a callback, a changed setting or a turn that ended.
+Only the native program named `agy` is run: the desktop IDE installs a
+launcher under the same name, which would open the IDE. `/usage` is never run
+to refresh an identified account, whose reports stay the reading however old.
+A window not in use comes with a reset time in 1970, which is read as none.
+
+**On the language server's route**, every readable running Antigravity
+language server also contributes its email/team account, and `/usage` is never
+run. Google's support has said that third-party apps should never call that
+server
+([antigravity-cli 2053](https://github.com/google-antigravity/antigravity-cli/issues/2053#issuecomment-7276575602)),
+which this route's notice says. Identified CLI weekly and five-hour windows take precedence
 over that same account's native model-family totals, whose window lengths are
 unknown. The original CLI observation time remains visible even when a native
 service is running. Different native team identities remain separate because
 the status-line payload provides no team identity.
 
-When no identified account is available, a running `agy` can supply anonymous
-quota through `/usage` in JSON print mode. This fallback starts no model turn;
-it is labeled **Antigravity CLI**, and automatic updates are disabled for the
-short-lived query. It cannot refresh an inactive identified CLI account. The
-verified CLI contract and official references are recorded in
+The CLI's saved sign-in is closed on both routes.
+
+The verified CLI contract and official references are recorded in
 [the Antigravity parity ledger](parity/c02b-antigravity-cursor.md#cli-account-selection-investigation-2026-10-22).
 
 Quota observations and complete per-call usage are persisted in Agent HUD's own

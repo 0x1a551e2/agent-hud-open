@@ -33,6 +33,7 @@ const fn no_wake(by: &'static [By]) -> Closed {
         uses: &[Use::Wake],
         by,
         basis: Basis::Unclear,
+        opened_by: &[],
         policy: "",
         about: None,
         checked: "",
@@ -80,6 +81,8 @@ impl World {
 fn waits_for_its_stop_hook(mut world: World, fake: &Arc<Fake>, id: &str, words: &str) {
     let mut now = LOOK + 2 * MINUTE;
     let kept = std::fs::read(world.kept(id)).unwrap();
+    // Why the person has it as well; a follow-up of Agent HUD's is not theirs.
+    let said = world.message(id).reason.clone();
     for run in ["this run", "the next"] {
         for _ in 0..3 {
             now += 5_000;
@@ -93,7 +96,7 @@ fn waits_for_its_stop_hook(mut world: World, fake: &Arc<Fake>, id: &str, words: 
             "{run}"
         );
         let message = world.message(id);
-        assert_eq!((&*message.state, &message.reason), ("queued", &None));
+        assert_eq!((&*message.state, &message.reason), ("queued", &said));
         // It is no try, and no reason to go on looking.
         assert!(world.messaging.wakeable().next().is_none(), "{run}");
         assert_eq!(std::fs::read(world.kept(id)).unwrap(), kept, "{run}");
@@ -224,6 +227,9 @@ fn an_agents_message_holds_back_none_behind_it() {
         operation: Operation::Enqueue,
         expected_turn_id: None,
         model: None,
+        images: Vec::new(),
+        permission: None,
+        reasoning_effort: None,
     };
     let asked = Asked {
         by: By::Here,
@@ -296,7 +302,9 @@ fn whether_a_session_is_woken_is_told_for_whoever_asks() {
     }
     let askers = [By::Agent, By::Here];
     for (rules, closed) in [(&AGENT, By::Agent), (&HERE, By::Here)] {
-        let (world, _fake) = world_by(Offers::default(), Access::of(rules));
+        let (mut world, _fake) = world_by(Offers::default(), Access::of(rules));
+        // As any call reads them first: agents' messages are on.
+        world.messaging.preferences = Preferences::read(&world.snapshot["settings"]);
         let rows = world.snapshot["sessions"].as_array().unwrap();
         let row = rows.iter().find(|row| row["id"] == KIMI).unwrap();
         let loaded = world.messaging.loaded();
@@ -326,7 +334,8 @@ fn an_agent_is_offered_no_start_and_gets_none() {
     assert_eq!(list["startFolders"]["kimi"], Value::Null);
     let refused = world.call(caller, "start_session", start.clone());
     assert_eq!(refused["delivered"], false, "{refused}");
-    let rule = words::closed(Language::En, Basis::Unclear, Use::Starts, "kimi");
+    // Off until the person turns on Kimi Code's KAP route.
+    let rule = words::closed(Language::En, delivery::Why::Off, Use::Starts, "kimi");
     assert_eq!(refused["reason"], rule);
     assert_eq!(world.messaging.journal.messages().count(), 0);
     assert!(fake.log().is_empty(), "{:?}", fake.log());

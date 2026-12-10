@@ -1,4 +1,6 @@
 pub(crate) use super::unix::folders::{is_reparse_point, link_folder, other_volume};
+#[cfg(any(test, feature = "fixtures"))]
+pub(crate) use super::unix::stand_in_executable;
 pub(crate) use super::unix::{
     engine_command, environment_value, hook_configuration, hook_text, is_shell, owned_by_user,
     owner_only, private_append, private_directory, private_file, read_stdin, small_file,
@@ -12,7 +14,9 @@ use std::{
 mod git;
 pub(crate) use git::git_command;
 mod apps;
+mod holder;
 mod process;
+pub(crate) use holder::file_holder;
 mod secrets;
 pub(crate) use apps::{activate_app, app_running, launch_app, ACTIVATES_APPS};
 pub(crate) use process::{
@@ -28,6 +32,12 @@ pub(crate) const READS_PROCESS_ENVIRONMENT: bool = false;
 pub(crate) const MOVES_CLAUDE_JOBS: bool = false;
 /// Claude has no desktop app on this host to open a Project thread in.
 pub(crate) const OPENS_CLAUDE_PROJECTS: bool = false;
+/// `text` as this file system compares folder names: plain text, with no
+/// trailing separator, and letter case kept (a case-sensitive volume keeps
+/// two folders apart that differ in case only).
+pub(crate) fn comparable_folder(text: &str) -> String {
+    text.trim_end_matches('/').to_owned()
+}
 pub(crate) const VALIDATION: &str = "unverified";
 pub(crate) const PORTABLE_VALIDATION: &str = "unverified";
 /// The operating system whose facts the agents' descriptors give here.
@@ -88,14 +98,25 @@ pub(crate) fn claude_desktop_bases(home: &Path, env: &Environment) -> Vec<PathBu
     vec![app_support(home, env).join("Claude")]
 }
 pub(crate) fn application_installed(home: &Path, env: &Environment, name: &str) -> bool {
+    application_places(home, env, name)
+        .iter()
+        .any(|entry| entry.is_file())
+}
+/// Where an app of this name is looked for: its desktop entry.
+pub(crate) fn application_places(home: &Path, env: &Environment, name: &str) -> Vec<PathBuf> {
     let file = format!("{}.desktop", name.to_lowercase().replace(' ', "-"));
     [
         data_home(home, env).join("applications"),
         PathBuf::from("/usr/share/applications"),
     ]
-    .iter()
-    .any(|dir| dir.join(&file).is_file())
+    .map(|dir| dir.join(&file))
+    .to_vec()
 }
+/// No bundle identifiers here.
+pub(crate) fn bundle_path(_id: &str) -> Option<PathBuf> {
+    None
+}
+pub(crate) use super::unix::{same_path, shell_path};
 pub(crate) fn registered_bundle(_id: &str) -> bool {
     false
 }
@@ -127,16 +148,24 @@ pub(crate) fn configure_command(_command: &mut Command) {}
 pub(crate) fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
     command.spawn()
 }
-pub(crate) fn engine_candidates(home: &Path, env: &Environment, name: &str) -> Vec<PathBuf> {
+/// Where a client's command line may be, in the order taken, and which of
+/// those are copies an app carries inside itself: known here, where each is
+/// listed, not read off the path.
+pub(crate) fn engine_places(
+    home: &Path,
+    env: &Environment,
+    name: &str,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     if name == "workbuddy-app" {
         // Only WorkBuddy's own install, never whatever else carries the name.
-        return [
+        let app = [
             "/usr/bin/workbuddy",
             "/opt/workbuddy/workbuddy",
             "/opt/WorkBuddy/workbuddy",
         ]
         .map(PathBuf::from)
         .to_vec();
+        return (app.clone(), app);
     }
     let mut paths = Vec::new();
     if name == "kimi" {
@@ -158,7 +187,7 @@ pub(crate) fn engine_candidates(home: &Path, env: &Environment, name: &str) -> V
         // OpenCode's install script's folder.
         paths.push(home.join(".opencode/bin/opencode"));
     }
-    paths
+    (paths, Vec::new())
 }
 pub(crate) fn engine_path(home: &Path, env: &Environment) -> String {
     let mut dirs = vec![
@@ -222,6 +251,12 @@ pub(crate) fn default_browser() -> Option<String> {
     None
 }
 
+/// A DeepSeek Harness link opens as any other here: one Harness app is
+/// known on this host, so the host with the session open needs no choosing.
+pub(crate) fn open_harness_url(url: &str, _host: Option<u32>) -> Result<(), String> {
+    open_session_url(url)
+}
+
 pub(crate) fn open_session_url(url: &str) -> Result<(), String> {
     super::unix::spawn_script(
         include_str!("../../../scripts/linux/open-session-url.sh"),
@@ -239,6 +274,12 @@ pub(crate) fn prepare_socket_address(_address: &mut libc::sockaddr_un) {}
 /// Linux suppresses SIGPIPE per send with MSG_NOSIGNAL instead.
 pub(crate) fn suppress_sigpipe(_fd: libc::c_int) {}
 pub(crate) const SOCKET_SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+
+/// Codex's tool servers keep running across an update here
+/// (`hud_tools::codex_tools_cut`).
+pub(crate) fn codex_tools_cut() -> bool {
+    false
+}
 
 #[cfg(test)]
 mod tests {

@@ -8,23 +8,6 @@ impl crate::AgentHudCore {
         self.settings["launchAtLogin"] == true
     }
 
-    pub fn client_hooks_enabled(&self) -> bool {
-        self.settings["clientHooks"] == true
-    }
-
-    /// The clients whose opt-in approval hook the user turned on
-    /// (`optInApprovals`); it goes in while client hooks are on.
-    pub fn opt_in_approvals(&self) -> Vec<String> {
-        self.settings["optInApprovals"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|id| opts_in(id))
-            .map(str::to_owned)
-            .collect()
-    }
-
     pub fn antigravity_cli_settings(&self) -> Vec<PathBuf> {
         self.settings["antigravityCliSettings"]
             .as_array()
@@ -92,6 +75,7 @@ impl crate::AgentHudCore {
         if !copied {
             return Ok(false);
         }
+        crate::client_switches::always_on(&mut next);
         let previous = std::mem::replace(&mut self.settings, next);
         if let Err(error) = self.save() {
             self.settings = previous;
@@ -105,6 +89,7 @@ impl crate::AgentHudCore {
         Self::validate_setting(key, value)?;
         let previous = self.settings.clone();
         self.settings[key] = value.clone();
+        crate::client_switches::always_on(&mut self.settings);
         if let Err(error) = self.save() {
             self.settings = previous;
             return Err(error);
@@ -160,10 +145,10 @@ impl crate::AgentHudCore {
             | "claudeAnswers"
             | "agentMessages"
             | "agentMessagesAsUser"
-            | "agentMessagesSteerOnOwn"
             | "claudeMessages"
             | "deepseekMessages"
             | "readCopilotQuota"
+            | agent_hud_agents::grok::account::CONSENT
             | "liveStatus"
             | "answerInHud"
             | "autoApprove"
@@ -174,10 +159,24 @@ impl crate::AgentHudCore {
             // Which agents' messages ask for a reply.
             "agentMessagesReplies"
                 if matches!(value.as_str(), Some("never" | "whenNeeded" | "always")) => {}
+            // When agents' messages go into a turn in progress.
+            "agentMessagesSteer"
+                if matches!(value.as_str(), Some("whenAsked" | "onOwn" | "always")) => {}
             // Passes in a row agents may message each other before the user
             // looks; null for no limit.
             "agentMessagesLimit"
                 if value.is_null() || value.as_u64().is_some_and(|v| (1..=1000).contains(&v)) => {}
+            // Folders agents may start sessions in, which only the person
+            // adds (messaging `Preferences::start_folders`): each absolute or
+            // under `~`, once.
+            "agentStartFolders"
+                if value.as_array().is_some_and(|folders| {
+                    folders.len() <= 100
+                        && folders.iter().enumerate().all(|(index, folder)| {
+                            folder.as_str().is_some_and(start_folder)
+                                && !folders[..index].contains(folder)
+                        })
+                }) => {}
             "approvalWaitMinutes"
                 if value
                     .as_u64()
@@ -239,6 +238,14 @@ impl crate::AgentHudCore {
             // How far each agent's quota may be read, by agent id (agents
             // `quota_reading::SETTING`).
             "quotaReading" if agent_hud_agents::account::quota_reading::valid(value) => {}
+            // How often each clock reads on its own (agents `pace::SETTING`).
+            "quotaPace" if agent_hud_agents::account::pace::valid(value) => {}
+            // The one way a provider's quota is read through, by provider id
+            // (agents `ways::SETTING`), and whether its accounts show apart
+            // or as one (agents `together::SETTING`).
+            "apiProfiles" if crate::snapshot::apis::valid(value) => {}
+            "quotaSource" if agent_hud_agents::account::ways::valid(value) => {}
+            "quotaAccounts" if agent_hud_agents::account::together::valid(value) => {}
             // The relay addresses whose balance may be read with the key the
             // client already sends them (agents `relays::CONSENT`).
             "relayReading"
@@ -271,6 +278,7 @@ impl crate::AgentHudCore {
                 }
             }
         }
+        crate::client_switches::always_on(&mut self.settings);
         self.requests.apply_settings(&self.settings);
         self.apply_user_prices();
         let enabled = serde_json::from_value(stored["providers"].clone())
@@ -301,13 +309,48 @@ impl crate::AgentHudCore {
 
 /// Whether the client with this id has a hook that goes in only once the
 /// user turns it on.
-fn opts_in(id: &str) -> bool {
+pub(crate) fn opts_in(id: &str) -> bool {
     agent_hud_agents::hooks::hooks_by_id(id).is_some_and(agent_hud_agents::hooks::Hooks::opt_in)
+}
+
+/// A folder as the person wrote it for starts: absolute, or `~` and under it.
+fn start_folder(folder: &str) -> bool {
+    folder.len() <= 1024
+        && folder.trim() == folder
+        && !folder.contains('\0')
+        && (folder == "~" || folder.starts_with("~/") || Path::new(folder).is_absolute())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_folders_persist_and_take_only_absolute_or_home_paths_once() {
+        let home = tempfile::tempdir().unwrap();
+        let mut core = AgentHudCore::new(vec![], home.path().to_owned());
+        let absolute = home.path().join("work").to_string_lossy().into_owned();
+        let folders = json!(["~/project", "~", absolute]);
+        core.apply_setting("agentStartFolders", &folders).unwrap();
+        let reopened = AgentHudCore::new(vec![], home.path().to_owned());
+        assert_eq!(reopened.settings["agentStartFolders"], folders);
+        core.apply_setting("agentStartFolders", &json!([])).unwrap();
+        for invalid in [
+            json!(["relative/folder"]),
+            json!(["~project"]),
+            json!([" ~/project"]),
+            json!(["~/project", "~/project"]),
+            json!([""]),
+            json!([7]),
+            json!("~/project"),
+        ] {
+            assert!(
+                core.apply_setting("agentStartFolders", &invalid).is_err(),
+                "{invalid}"
+            );
+            assert_eq!(core.settings["agentStartFolders"], json!([]));
+        }
+    }
 
     #[test]
     fn quota_display_defaults_to_consumed_and_persists_only_supported_choices() {
@@ -328,6 +371,18 @@ mod tests {
     }
 
     #[test]
+    fn grok_bot_sign_in_requires_an_explicit_boolean_and_persists() {
+        let home = tempfile::tempdir().unwrap();
+        let mut core = AgentHudCore::new(vec![], home.path().to_owned());
+        let key = agent_hud_agents::grok::account::CONSENT;
+        assert_eq!(core.settings[key], false);
+        assert!(core.apply_setting(key, &json!("true")).is_err());
+        core.apply_setting(key, &json!(true)).unwrap();
+        let reopened = AgentHudCore::new(vec![], home.path().to_owned());
+        assert_eq!(reopened.settings[key], true);
+    }
+
+    #[test]
     fn quota_reading_levels_persist_and_reject_unknown_levels() {
         let home = tempfile::tempdir().unwrap();
         let mut core = AgentHudCore::new(vec![], home.path().to_owned());
@@ -344,6 +399,48 @@ mod tests {
             assert!(core.apply_setting("quotaReading", &invalid).is_err());
             assert_eq!(core.settings["quotaReading"], levels);
         }
+    }
+
+    /// The way a provider's quota is read through and whether its accounts
+    /// show as one are kept by provider, and nothing else is taken.
+    #[test]
+    fn a_quotas_way_and_its_accounts_as_one_persist_by_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let mut core = AgentHudCore::new(vec![], home.path().to_owned());
+        assert_eq!(core.settings["quotaSource"], json!({}));
+        assert_eq!(core.settings["quotaAccounts"], json!({}));
+        let ways = json!({"claude": "desktop", "codex": "auto"});
+        let accounts = json!({"claude": "merged", "codex": "apart"});
+        core.apply_setting("quotaSource", &ways).unwrap();
+        core.apply_setting("quotaAccounts", &accounts).unwrap();
+        let reopened = AgentHudCore::new(vec![], home.path().to_owned());
+        assert_eq!(reopened.settings["quotaSource"], ways);
+        assert_eq!(reopened.settings["quotaAccounts"], accounts);
+        for invalid in [json!({"claude": 1}), json!(["claude"]), json!(null)] {
+            assert!(core.apply_setting("quotaSource", &invalid).is_err());
+            assert!(core.apply_setting("quotaAccounts", &invalid).is_err());
+        }
+        assert!(core
+            .apply_setting("quotaAccounts", &json!({"claude": "both"}))
+            .is_err());
+        assert_eq!(core.settings["quotaSource"], ways);
+        assert_eq!(core.settings["quotaAccounts"], accounts);
+    }
+
+    /// A quota way an earlier build saved is read back as the engine it
+    /// reads for where it is all that engine reads by; any other is kept as
+    /// it was.
+    #[test]
+    fn a_saved_quota_way_comes_back_as_its_engine() {
+        let home = tempfile::tempdir().unwrap();
+        let saved = json!({"settings": {"quotaSource":
+            {"antigravity": "languageServer", "codex": "pi", "claude": "smart"}}, "providers": {}});
+        std::fs::write(home.path().join("settings.json"), saved.to_string()).unwrap();
+        let core = AgentHudCore::new(vec![], home.path().to_owned());
+        assert_eq!(
+            core.settings["quotaSource"],
+            json!({"antigravity": "desktop", "codex": "pi", "claude": "smart"})
+        );
     }
 
     #[test]

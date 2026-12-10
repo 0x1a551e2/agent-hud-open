@@ -1,5 +1,6 @@
 //! The session list: a page of the sessions a scope, its filters and a search
 //! select, with the day totals and projects they fall under.
+use super::search::FoldedQuery;
 use crate::*;
 
 fn session_project(target: &Value, cwd: Option<&str>) -> Option<String> {
@@ -44,7 +45,7 @@ impl AgentHudCore {
             })
             .transpose()?
             .unwrap_or(100)
-            .min(200) as usize;
+            .min(1000) as usize; // A whole list read at one revision.
         let roots = params
             .get("rootsOnly")
             .map(|v| v.as_bool().ok_or("rootsOnly must be a boolean"))
@@ -93,13 +94,13 @@ impl AgentHudCore {
         }
         let source_filter = strings(&params, "sources")?;
         let project_filter = strings(&params, "projects")?;
-        let search = params
-            .get("search")
-            .map(|v| v.as_str().ok_or("search must be a string"))
-            .transpose()?
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
+        let search = FoldedQuery::new(
+            params
+                .get("search")
+                .map(|v| v.as_str().ok_or("search must be a string"))
+                .transpose()?
+                .unwrap_or(""),
+        );
         let zone = params
             .get("timeZone")
             .map(|v| {
@@ -118,37 +119,36 @@ impl AgentHudCore {
             .map(|l| (l.source.as_str(), l.id.as_str()))
             .collect::<HashSet<_>>();
         let children = Self::active_subagents(&logs, now);
-        let scoped = logs
-            .into_iter()
-            // Internal Project executors remain available by id and for usage,
-            // but their original conversation is the root list entry.
-            .filter(|log| !roots || parent.is_some() || !self.is_claude_project_worker(log))
-            .filter(|log| {
-                let related = if let Some(parent) = parent {
-                    log.live.parent_id.as_deref() == Some(parent)
-                } else {
-                    !roots
-                        || log
-                            .live
-                            .parent_id
-                            .as_deref()
-                            .is_none_or(|id| !ids.contains(&(log.source.as_str(), id)))
-                };
-                // A list's window is time alone: a turn that looks in flight
-                // keeps no session in it (owner, 2026-10-26).
-                let days = if scope == "active" { 1 } else { 7 };
-                related
-                    && (scope == "all"
-                        || presentation
-                            .activity_at(
-                                log,
-                                children
-                                    .get(&(log.source.as_str(), log.id.as_str()))
-                                    .copied(),
-                            )
-                            .is_some_and(|at| at >= now - days * 86_400_000))
-            })
-            .collect::<Vec<_>>();
+        let window = |log: &LogHead| {
+            // A list's window is time alone: a turn that looks in flight
+            // keeps no session in it (owner, 2026-10-26).
+            let days = if scope == "active" { 1 } else { 7 };
+            scope == "all"
+                || presentation
+                    .activity_at(
+                        log,
+                        children
+                            .get(&(log.source.as_str(), log.id.as_str()))
+                            .copied(),
+                    )
+                    .is_some_and(|at| at >= now - days * 86_400_000)
+        };
+        let scoped =
+            super::families::listed(&self.claude_desktop.index, &ids, &logs, window, |log| {
+                // Internal Project executors remain available by id and for usage,
+                // but their original conversation is the root list entry.
+                (!roots || parent.is_some() || !self.is_claude_project_worker(log))
+                    && if let Some(parent) = parent {
+                        log.live.parent_id.as_deref() == Some(parent)
+                    } else {
+                        !roots
+                            || log
+                                .live
+                                .parent_id
+                                .as_deref()
+                                .is_none_or(|id| !ids.contains(&(log.source.as_str(), id)))
+                    }
+            });
         let mut extras = if parent.is_none() && self.hook_events.revision() != 0 {
             let existing = self.known_sessions();
             self.hook_events
@@ -215,7 +215,7 @@ impl AgentHudCore {
             projects
                 .iter()
                 .map(|entry| normalize_project_filter(entry))
-                .collect::<Vec<_>>()
+                .collect::<HashSet<_>>()
         });
         let in_project = |target: &Value, cwd: Option<&str>| {
             let id =
@@ -231,31 +231,30 @@ impl AgentHudCore {
                     && source_filter
                         .as_ref()
                         .is_none_or(|sources| sources.contains(&log.source))
-                    && wanted.as_ref().is_none_or(|wanted| project_of(log.cwd.as_deref()) == *wanted)
+                    && wanted
+                        .as_ref()
+                        .is_none_or(|wanted| project_of(log.cwd.as_deref()) == *wanted)
                     && in_project(&Value::Null, log.cwd.as_deref())
-                    && (search.is_empty()
-                        || [
-                            Some(log.id.as_str()),
-                            Some(log.source.as_str()),
-                            agent_hud_agents::by_id(&log.source).map(|agent| agent.name),
-                            // The client as the list names it: "Codex Desktop".
-                            crate::naming::clients::client_name(&log.source, log.client.as_deref()).as_deref(),
-                            Some(log.title.as_str()),
-                            Some(log.model.as_str()),
-                            log.cwd.as_deref(),
-                            self.usage_projection
-                                .as_ref()
-                                .and_then(|p| p.titles.get(&log.id))
-                                .map(String::as_str),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .any(|field| field.to_lowercase().contains(&search))
+                    && (search.matches_any([
+                        Some(log.id.as_str()),
+                        Some(log.source.as_str()),
+                        agent_hud_agents::by_id(&log.source).map(|agent| agent.name),
+                        // The client as the list names it: "Codex Desktop".
+                        crate::naming::clients::client_name(&log.source, log.client.as_deref())
+                            .as_deref(),
+                        Some(log.title.as_str()),
+                        Some(log.model.as_str()),
+                        log.cwd.as_deref(),
+                        self.usage_projection
+                            .as_ref()
+                            .and_then(|p| p.titles.get(&log.id))
+                            .map(String::as_str),
+                    ])
                         // The model as people read it: "Opus 4.5".
                         || (!log.model.is_empty()
-                            && crate::naming::model_names::consumer_name(&format!("{}-model:{}", log.source, log.model))
-                                .to_lowercase()
-                                .contains(&search)))
+                            && search.matches(&crate::naming::model_names::consumer_name(
+                                &format!("{}-model:{}", log.source, log.model),
+                            ))))
             })
             .collect::<Vec<_>>();
         // Keep the complete history as cheap heads; serialize only this page.
@@ -279,14 +278,11 @@ impl AgentHudCore {
                                     == *wanted
                             })
                             && in_project(&row["navigationTarget"], row["cwd"].as_str())
-                            && (search.is_empty()
-                                || ["id", "source", "title", "model", "cwd", "project"]
+                            && search.matches_any(
+                                ["id", "source", "title", "model", "cwd", "project"]
                                     .iter()
-                                    .any(|key| {
-                                        row[*key].as_str().is_some_and(|field| {
-                                            field.to_lowercase().contains(&search)
-                                        })
-                                    }))
+                                    .map(|key| row[*key].as_str()),
+                            )
                     })
                     .map(Row::Extra),
             )
@@ -326,19 +322,18 @@ impl AgentHudCore {
                 },
             }
         };
-        // Order the complete persisted heads before paging. Rendering a small
-        // HUD page must not silently cap its scope at the first 200 rows.
+        // Order the complete persisted heads before paging, parsing each row's
+        // message timestamp once rather than inside every comparison.
         let mut rows = rows
             .drain(..)
             .map(|row| {
                 let state = state(&row);
-                (row, state)
+                let at = message_at(&row);
+                (row, state, at)
             })
             .collect::<Vec<_>>();
-        rows.sort_unstable_by(|(a, _), (b, _)| {
-            message_at(b)
-                .cmp(&message_at(a))
-                .then_with(|| identity(a).cmp(&identity(b)))
+        rows.sort_unstable_by(|(a, _, at_a), (b, _, at_b)| {
+            at_b.cmp(at_a).then_with(|| identity(a).cmp(&identity(b)))
         });
         let total = rows.len();
         let claude_shares = self.claude_window_shares(now);
@@ -369,9 +364,9 @@ impl AgentHudCore {
         let today = statistics::local_date(zone, now);
         let named = today - chrono::Days::new(6);
         let mut days = Vec::<Day>::new();
-        for (index, (row, _)) in rows.iter().enumerate() {
-            let date = message_at(row)
-                .map(|at| statistics::local_date(zone, at.min(now)))
+        for (index, (row, _, at)) in rows.iter().enumerate() {
+            let date = at
+                .map(|ms| statistics::local_date(zone, ms.min(now)))
                 .filter(|date| *date >= named);
             if days.last().is_none_or(|day| day.date != date) {
                 days.push(Day {
@@ -479,7 +474,7 @@ impl AgentHudCore {
             .into_iter()
             .skip(offset)
             .take(limit)
-            .map(|(row, state)| match row {
+            .map(|(row, state, _)| match row {
                 Row::Extra(mut value) => {
                     value["state"] = json!(state);
                     value

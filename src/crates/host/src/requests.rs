@@ -12,11 +12,14 @@ use tauri::Manager;
 
 #[tauri::command]
 pub(crate) async fn native_request(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     method: String,
     params: Value,
     service: tauri::State<'_, Service>,
 ) -> Result<Value, String> {
+    // What the person agrees to, they agree to in Settings alone.
+    let in_settings = window.label() == "main";
     let backend = Arc::clone(&service.backend);
     let latest_snapshot = Arc::clone(&service.latest_snapshot);
     let hooks = Arc::clone(&service.hooks);
@@ -66,6 +69,50 @@ pub(crate) async fn native_request(
                     params["method"].as_str().ok_or("Extension method is required")?,
                     params.get("params").cloned().unwrap_or(Value::Null),
                 );
+        }
+        if method == "set_agent_switch" {
+            if !in_settings {
+                return Err("An agent's switch is turned in Settings".into());
+            }
+            let mut backend = backend.lock().unwrap_or_else(PoisonError::into_inner);
+            return backend.set_agent_switch(&app, &params);
+        }
+        if method == "set_agent_engine" {
+            if !in_settings {
+                return Err("An agent's engine is chosen in Settings".into());
+            }
+            let mut backend = backend.lock().unwrap_or_else(PoisonError::into_inner);
+            return backend.set_agent_engine(&app, &params);
+        }
+        if method == "brand_rows" {
+            if !in_settings {
+                return Err("Where a client is installed is shown and set in Settings".into());
+            }
+            // With how each agent's ACP server stands, which only the
+            // senders in this app know; none where Agent HUD drives none.
+            let mut rows = agent_hud_runtime::brand_rows(&params)?;
+            if let Ok(messages) = crate::held::messages(&app) {
+                for row in rows.as_array_mut().into_iter().flatten() {
+                    let id = row["id"].as_str().unwrap_or_default().to_owned();
+                    if let Some(status) = messages.acp_status(&id) {
+                        row["acp"] = serde_json::json!(status);
+                    }
+                }
+            }
+            return Ok(rows);
+        }
+        // Where a client's program is names the person's folders, and the
+        // path they write for one is run: both belong to Settings on this
+        // computer. Any other window gets the plain answer below.
+        if matches!(method.as_str(), "client_installs" | "set_program_path") {
+            if !in_settings {
+                return Err("Where a client is installed is shown and set in Settings".into());
+            }
+            if method == "client_installs" {
+                return agent_hud_runtime::client_installs(&params);
+            }
+            let mut backend = backend.lock().unwrap_or_else(PoisonError::into_inner);
+            return backend.set_program_path(&app, &params);
         }
         let mut params=params;
         // The demo never reaches outside its own folder: no login item, no

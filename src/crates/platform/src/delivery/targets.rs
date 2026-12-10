@@ -28,14 +28,45 @@ impl LocalClients {
     pub fn update_targets(&self, targets: Vec<SessionTarget>) {
         *self.targets.lock().unwrap_or_else(PoisonError::into_inner) = targets;
     }
+    /// Adds the sessions not known yet. Unlike `update_targets` it takes none
+    /// away, which a send handed over meanwhile may still need.
+    pub fn add_targets(&self, targets: Vec<SessionTarget>) {
+        let mut known = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        for target in targets {
+            let same = |other: &SessionTarget| {
+                other.provider == target.provider && other.session_id == target.session_id
+            };
+            if !known.iter().any(same) {
+                known.push(target);
+            }
+        }
+    }
     pub fn capabilities(&self) -> Vec<Capability> {
         let mut capabilities = self.implemented();
         for capability in &mut capabilities {
             if let Some(rule) = closed_entirely(self.access, capability.provider, Use::Messages) {
                 capability.supported = false;
                 capability.operations.clear();
-                capability.notice = closed_notice(rule);
+                capability.notice = closed_notice(self.access, rule);
+            } else if self.to_started_alone(capability.provider) {
+                // Its ACP server takes words alone, into what it started.
+                capability.supported = self.sends_to_started(capability.provider);
+                capability.operations = vec![Operation::Automatic];
+                capability.notice = "Messages go only into sessions Agent HUD started with the client's ACP server; a second prompt goes into a turn it runs.".into();
             }
+            // Stopping and steering a turn are offered as the agent's brand
+            // says for this system and the switches that are on.
+            let brand_says = |operation| super::way::offered(self, capability.provider, operation);
+            for operation in [Operation::Steer, Operation::Interrupt] {
+                let (Some(offered), true) = (brand_says(operation), capability.supported) else {
+                    continue;
+                };
+                capability.operations.retain(|one| *one != operation);
+                if offered {
+                    capability.operations.push(operation);
+                }
+            }
+            capability.operations.sort_by_key(|one| *one as u8);
         }
         capabilities
     }
@@ -56,7 +87,7 @@ impl LocalClients {
                 operations: codex::OPERATIONS.to_vec(),
                 plugin_preparation: false,
                 automatic_installation: false,
-                notice: "Connects to an existing Desktop owner, or a shared CLI daemon on Unix. Windows supports Desktop start/steer and the persistent queue. Desktop interrupt and Windows CLI owner control are unsupported; uncertain submissions are never resent.".into(),
+                notice: "Messages go into Codex's queue, which the Codex holding the thread runs after its current turn; without the desktop app, a thread nothing holds runs it in codex exec. Steering and stopping a turn are unsupported; uncertain submissions are never resent.".into(),
             },
             Capability {
                 provider: Provider::Antigravity,
@@ -83,12 +114,6 @@ impl LocalClients {
             hook_capability(Provider::Pi),
             hook_capability(Provider::OpenCode),
         ]
-    }
-    /// Whether a Codex app or daemon that takes a steer answers now: the
-    /// thread being open is not enough when the desktop app no longer
-    /// listens on its owner socket (#178).
-    pub fn codex_takes_steer(&self) -> bool {
-        self.codex.steer_owner(&self.paths.codex_data)
     }
     /// Whether DeepSeek Harness session `session_id` runs a plugin that takes
     /// a steer; an older one refuses it until Harness restarts.
@@ -143,7 +168,11 @@ impl LocalClients {
                     _ => Some(false),
                 };
                 let notice: Cow<'static, str> = match target.provider {
-                    _ if closed.is_some() => Cow::Owned(closed.map(closed_notice).unwrap_or_default()),
+                    _ if closed.is_some() => Cow::Owned(
+                        closed
+                            .map(|rule| closed_notice(self.access, rule))
+                            .unwrap_or_default(),
+                    ),
                     Provider::Claude if reachable == Some(true) => {
                         Cow::Borrowed("Plugin checked in; submission will wait for idle")
                     }
@@ -157,8 +186,15 @@ impl LocalClients {
                         "DeepSeek Harness plugin is not loaded or its check-in expired",
                     ),
                     Provider::Codex => Cow::Borrowed(
-                        "Known thread; native owner availability is verified at submission",
+                        "Known thread; the message goes into Codex's queue",
                     ),
+                    Provider::Antigravity
+                        if self.to_server(target.provider, &target.session_id) =>
+                    {
+                        Cow::Borrowed(
+                            "Its ACP server says at submission whether it started this session",
+                        )
+                    }
                     Provider::Antigravity => Cow::Borrowed(
                         "Known cascade; local language server availability is verified at submission",
                     ),
@@ -277,10 +313,9 @@ mod tests {
     use super::*;
     use agent_hud_agents::Os;
 
-    const POSIX_HOOK_PROVIDERS: [Provider; 6] = [
+    const POSIX_HOOK_PROVIDERS: [Provider; 5] = [
         Provider::Cursor,
         Provider::Trae,
-        Provider::WorkBuddy,
         Provider::ZCode,
         Provider::Qoder,
         Provider::Kimi,
@@ -304,10 +339,10 @@ mod tests {
                     assert!(cap.notice.contains("Windows"), "{}", cap.notice);
                 }
             }
-            for observer in [Provider::Pi, Provider::OpenCode] {
-                let cap = hook_capability_on(observer, os);
-                assert!(cap.supported, "{observer:?} on {os:?}");
-                assert!(cap.automatic_installation, "{observer:?} on {os:?}");
+            for provider in [Provider::Pi, Provider::OpenCode, Provider::WorkBuddy] {
+                let cap = hook_capability_on(provider, os);
+                assert!(cap.supported, "{provider:?} on {os:?}");
+                assert!(cap.automatic_installation, "{provider:?} on {os:?}");
                 assert_eq!(cap.operations, [Operation::Automatic, Operation::Enqueue]);
             }
         }
@@ -323,7 +358,7 @@ mod tests {
         };
         let targets = POSIX_HOOK_PROVIDERS
             .into_iter()
-            .chain([Provider::Pi, Provider::OpenCode])
+            .chain([Provider::Pi, Provider::OpenCode, Provider::WorkBuddy])
             .map(|provider| SessionTarget {
                 provider,
                 session_id: format!("{}:s1", provider.as_str()),

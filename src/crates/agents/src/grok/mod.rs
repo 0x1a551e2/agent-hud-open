@@ -1,9 +1,11 @@
 //! Grok: the CLI and Grok Bot, two sources.
 pub mod account;
 pub mod bot;
+pub mod brand;
 pub mod cache;
 pub mod credits;
 pub mod plans;
+mod sign_in;
 pub mod transcript;
 mod usage;
 mod weekly;
@@ -91,3 +93,6 @@ pub static BOT: Agent = Agent {
     },
     discovery: &BOT_DISCOVERY,
 };
+
+#[cfg(test)]
+mod sign_in_tests;

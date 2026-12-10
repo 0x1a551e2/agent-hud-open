@@ -15,7 +15,7 @@ pub fn deepseek_ready(language: Language) -> String {
     tr_in(language, "Agent HUD's plugin checked in; the message joins the session's queue and goes in once it is idle.")
 }
 pub fn deepseek_not_loaded(language: Language) -> String {
-    tr_in(language, "Agent HUD's DeepSeek Harness plugin is not running in this session (install it in Settings → Agents), or the session is closed.")
+    tr_in(language, "Agent HUD's DeepSeek Harness plugin is not running in this session (install it in Settings → Messages), or the session is closed.")
 }
 pub fn codex_open(language: Language) -> String {
     tr_in(
@@ -29,22 +29,32 @@ pub fn codex_wakes(language: Language) -> String {
         "Agent HUD opens the thread in the Codex app to deliver it.",
     )
 }
-pub fn codex_waits(language: Language) -> String {
+pub fn codex_runs(language: Language) -> String {
     tr_in(
         language,
-        "Codex keeps it queued until a Codex app or command line opens this thread.",
+        "No Codex has this thread open; Agent HUD runs the message in Codex's command line in the background.",
     )
 }
 pub fn codex_no_command(language: Language) -> String {
-    tr_in(
-        language,
-        "No Codex command line was found to queue the message through.",
-    )
+    tr_in(language, "No Codex was found to queue the message through.")
 }
 pub fn antigravity_waits(language: Language) -> String {
     tr_in(
         language,
         "Antigravity delivers the message through its running local service when sent.",
+    )
+}
+/// A conversation of agy's own that Agent HUD did not start.
+pub fn antigravity_command_line(language: Language) -> String {
+    tr_in(
+        language,
+        "This Antigravity session belongs to its command line (agy), which takes a message only in a session Agent HUD started.",
+    )
+}
+pub fn antigravity_started(language: Language) -> String {
+    tr_in(
+        language,
+        "Antigravity takes the message only if Agent HUD started this session through agy acp.",
     )
 }
 /// How a client is named in a reason.
@@ -61,6 +71,10 @@ pub fn client_name(client: &str) -> &'static str {
         "kimi" => "Kimi Code",
         "pi" => "Pi",
         "opencode" => "OpenCode",
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "deepseek" => "DeepSeek Harness",
         _ => "This client",
     }
 }
@@ -151,4 +165,15 @@ pub fn acp_failed(language: Language, client: &str, reason: &str) -> String {
         &tr_in(language, "Agent HUD could not open this {{client}} session through its ACP server ({{reason}}): its stop hook hands the message over when its next turn ends, and the message expires if no turn ends within an hour."),
         &[("client", &client), ("reason", &reason)],
     )
+}
+/// A message waiting in the queue of a Codex session another program has
+/// open (`undelivered::HELD_ELSEWHERE`), named where known.
+pub fn held_elsewhere(language: Language, holder: Option<&str>) -> String {
+    match holder {
+        Some(app) => fill(
+            &tr_in(language, "{{app}} has this Codex session open, not Agent HUD: the message waits in the session's queue and goes in as a new turn once its current turn ends. If that turn is stopped in {{app}}, the message keeps waiting until someone continues there."),
+            &[("app", &app)],
+        ),
+        None => tr_in(language, "Another program has this Codex session open, not Agent HUD: the message waits in the session's queue and goes in as a new turn once its current turn ends. If that turn is stopped there, the message keeps waiting until someone continues there."),
+    }
 }

@@ -1,6 +1,6 @@
 //! A model's price as the Statistics window quotes it: from a relay, the
 //! owner, or the catalog, and which list it came from.
-use super::overrides::{listed_rates, openrouter_rates, overrides};
+use super::overrides::{listed_rates, read_overrides};
 use super::*;
 
 /// Where a call's price comes from, in the order it is looked for.
@@ -46,34 +46,41 @@ pub(super) fn quote(consumer: &str, region: Region) -> Option<(Origin, Quote)> {
         .split_once("-model:")
         .map_or(consumer, |(_, model)| model);
     let bare = base.split_once("-model:").map_or(base, |(_, model)| model);
-    // What the overrides say, read at once.
-    let (custom, local_kind, relay, multiplier, openrouter) = overrides(|held| {
+    // What the overrides say, read at once. OpenRouter fallback is resolved
+    // lazily below only when built-in pricing misses or a route requests it.
+    let (custom, local_kind, relay, multiplier) = read_overrides(|held| {
         let user = &held.user;
-        let custom = |name: &str| {
-            user.custom.get(name).cloned().or_else(|| {
-                let normalized = normalized_model_name(name)?;
-                let route = name.split_once('#').map(|(_, route)| route);
-                user.custom
-                    .iter()
-                    .find(|(listed, _)| {
-                        listed.split_once('#').map(|(_, route)| route) == route
-                            && normalized_model_name(listed).as_deref() == Some(normalized.as_str())
-                    })
-                    .map(|(_, price)| price.clone())
-            })
+        let custom = if user.custom.is_empty() {
+            None
+        } else {
+            let lookup = |name: &str| {
+                user.custom.get(name).cloned().or_else(|| {
+                    let normalized = normalized_model_name(name)?;
+                    let route = name.split_once('#').map(|(_, route)| route);
+                    user.custom
+                        .iter()
+                        .find(|(listed, _)| {
+                            listed.split_once('#').map(|(_, route)| route) == route
+                                && normalized_model_name(listed).as_deref()
+                                    == Some(normalized.as_str())
+                        })
+                        .map(|(_, price)| price.clone())
+                })
+            };
+            lookup(model).or_else(|| route.and_then(|_| lookup(bare)))
         };
-        let custom = custom(model).or_else(|| route.and_then(|_| custom(bare)));
-        let route = route.unwrap_or("");
-        let relay = held.routes.get(route).and_then(|prices| {
-            listed_rates(&prices.models, bare).map(|rates| (prices.currency.clone(), *rates))
-        });
-        (
-            custom,
-            user.local_kinds.get(route).copied(),
-            relay,
-            user.multipliers.get(route).copied(),
-            openrouter_rates(&held.openrouter, bare),
-        )
+        let (local_kind, relay, multiplier) = match route {
+            Some(route) => (
+                user.local_kinds.get(route).copied(),
+                held.routes.get(route).and_then(|prices| {
+                    listed_rates(&prices.models, bare)
+                        .map(|rates| (prices.currency.clone(), *rates))
+                }),
+                user.multipliers.get(route).copied(),
+            ),
+            None => (None, None, None),
+        };
+        (custom, local_kind, relay, multiplier)
     });
     if let Some((currency, rates)) = custom {
         return Some((Origin::Custom, Quote::Flat(currency, rates)));
@@ -95,7 +102,7 @@ pub(super) fn quote(consumer: &str, region: Region) -> Option<(Origin, Quote)> {
             if let Some(found) = listing(base, region) {
                 return Some((Origin::Multiplier, Quote::Listed(found, times)));
             }
-            return openrouter.map(|rates| {
+            return read_overrides(|held| held.openrouter.rates(bare)).map(|rates| {
                 (
                     Origin::Multiplier,
                     Quote::Flat(
@@ -106,7 +113,7 @@ pub(super) fn quote(consumer: &str, region: Region) -> Option<(Origin, Quote)> {
             });
         }
         if matches!(route, "openrouter" | "openrouter.ai") {
-            return openrouter.map(|rates| {
+            return read_overrides(|held| held.openrouter.rates(bare)).map(|rates| {
                 (
                     Origin::Relay,
                     Quote::Flat(Region::International.currency().into(), rates),
@@ -118,7 +125,7 @@ pub(super) fn quote(consumer: &str, region: Region) -> Option<(Origin, Quote)> {
         return Some((Origin::Catalog, Quote::Listed(found, 1.0)));
     }
     if route.is_none() || route.is_some_and(|r| catalog().vendor_services.contains_key(r)) {
-        return openrouter.map(|rates| {
+        return read_overrides(|held| held.openrouter.rates(bare)).map(|rates| {
             (
                 Origin::Catalog,
                 Quote::Flat(Region::International.currency().into(), rates),

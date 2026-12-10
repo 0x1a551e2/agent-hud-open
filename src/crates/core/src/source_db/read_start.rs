@@ -1,9 +1,9 @@
 //! Where a read of a client's database or session file begins: where the
 //! last read stopped, a grown file's new part, or the start of a new file.
-use super::reader_version;
+use super::{is_sqlite_source, reader_version};
 use crate::{log_files::FileStamp, source_batches, AgentHudCore, Log, PARSER_VERSION};
 use serde_json::json;
-use std::{path::Path, time::SystemTime};
+use std::{fs, path::Path, time::SystemTime};
 
 impl AgentHudCore {
     /// The file's cursor log a read of `path` goes on with: the last read's,
@@ -42,10 +42,26 @@ impl AgentHudCore {
                 || old.reader_version != reader_version
                 || old.gone
         });
+        let is_sqlite = is_sqlite_source(path, stamp.source);
+        let not_shrunk = previous.as_ref().is_some_and(|old| {
+            if stamp.length >= old.length {
+                return true;
+            }
+            // A SQLite WAL checkpoint shrinks `db + wal` back to `db` without
+            // discarding rows; keep the watermark while the main `.db` file
+            // itself did not shrink.
+            is_sqlite
+                && stored
+                    .as_ref()
+                    .and_then(|log| log.source_state["dbLength"].as_u64())
+                    .is_some_and(|prev_db| {
+                        fs::metadata(path).is_ok_and(|meta| meta.len() >= prev_db)
+                    })
+        });
         let can_grow_incrementally = !continuing
+            && not_shrunk
             && previous.as_ref().is_some_and(|old| {
-                stamp.length >= old.length
-                    && old.parser_version == PARSER_VERSION
+                old.parser_version == PARSER_VERSION
                     && old.reader_version == reader_version
                     && !old.gone
             });

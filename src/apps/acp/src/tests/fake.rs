@@ -31,6 +31,14 @@ pub struct Offers {
     pub hangs: bool,
     /// It stalls here.
     pub stalls: Option<Stall>,
+    /// The version it names itself by in `initialize` (v1); none, and it
+    /// names none.
+    pub version: Option<&'static str>,
+    /// A prompt into a session whose turn runs ends the earlier prompt at
+    /// once, with nothing more said in it, and goes on in its place; each
+    /// turn that is not ended so says "answer to <its words>" (v1), as
+    /// `agy acp` does.
+    pub steers: bool,
 }
 
 /// Where a fake agent stalls.
@@ -64,6 +72,8 @@ pub struct Fake {
     crash: Mutex<Option<oneshot::Sender<()>>>,
     refusals: Mutex<Vec<(&'static str, Option<Error>)>>,
     failure: Mutex<Option<Error>>,
+    /// Ends the turn in a session at once, by its id (`Offers::steers`).
+    running: Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>,
 }
 
 impl Fake {
@@ -209,7 +219,8 @@ fn chatter() -> Vec<v1::schema::SessionUpdate> {
 
 fn speak_v1(fake: Arc<Fake>) -> impl ConnectTo<Client> {
     use v1::schema as s;
-    let (a, b, c, d, e, f) = (
+    let (a, b, c, d, e, f, g) = (
+        fake.clone(),
         fake.clone(),
         fake.clone(),
         fake.clone(),
@@ -217,8 +228,36 @@ fn speak_v1(fake: Arc<Fake>) -> impl ConnectTo<Client> {
         fake.clone(),
         fake,
     );
+    let cancelled = g.clone();
     Agent
         .v1()
+        .on_receive_notification(
+            async move |cancel: s::CancelNotification, _cx| {
+                cancelled.note(format!("cancel {}", cancel.session_id));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: s::SetSessionConfigOptionRequest,
+                        responder: v1::Responder<s::SetSessionConfigOptionResponse>,
+                        _cx| {
+                let value = match &request.value {
+                    s::SessionConfigOptionValue::ValueId { value } => value.to_string(),
+                    _ => String::new(),
+                };
+                if value == "refused" {
+                    g.note(format!("refused {} {}", request.config_id, value));
+                    return responder.respond_with_error(Error::invalid_params());
+                }
+                g.note(format!(
+                    "set {} {} {value}",
+                    request.session_id, request.config_id
+                ));
+                responder.respond(s::SetSessionConfigOptionResponse::new(vec![]))
+            },
+            on_receive_request!(),
+        )
         .on_receive_request(
             async move |request: s::InitializeRequest,
                         responder: v1::Responder<s::InitializeResponse>,
@@ -238,8 +277,11 @@ fn speak_v1(fake: Arc<Fake>) -> impl ConnectTo<Client> {
                 let can = s::AgentCapabilities::new()
                     .load_session(a.offers.load)
                     .session_capabilities(sessions);
+                let info = a.offers.version.map(|v| s::Implementation::new("fake", v));
                 responder.respond(
-                    s::InitializeResponse::new(request.protocol_version).agent_capabilities(can),
+                    s::InitializeResponse::new(request.protocol_version)
+                        .agent_capabilities(can)
+                        .agent_info(info),
                 )
             },
             on_receive_request!(),
@@ -307,10 +349,14 @@ fn speak_v1(fake: Arc<Fake>) -> impl ConnectTo<Client> {
             async move |request: s::PromptRequest,
                         responder: v1::Responder<s::PromptResponse>,
                         cx: v1::ConnectionTo<Client>| {
-                let text = request.prompt.into_iter().filter_map(|block| match block {
-                    s::ContentBlock::Text(text) => Some(text.text),
-                    _ => None,
-                });
+                let text: String = request
+                    .prompt
+                    .into_iter()
+                    .filter_map(|block| match block {
+                        s::ContentBlock::Text(text) => Some(text.text),
+                        _ => None,
+                    })
+                    .collect();
                 let session = request.session_id;
                 let tell = |update| {
                     let update = s::SessionNotification::new(session.clone(), update);
@@ -321,7 +367,7 @@ fn speak_v1(fake: Arc<Fake>) -> impl ConnectTo<Client> {
                     f.note(format!("refused {session}"));
                     return responder.respond_with_error(error);
                 }
-                f.prompted(&session, text);
+                f.prompted(&session, [text.clone()]);
                 if f.stalls(Stall::Crash) {
                     std::mem::forget(responder);
                     f.crash();
@@ -329,6 +375,15 @@ fn speak_v1(fake: Arc<Fake>) -> impl ConnectTo<Client> {
                 }
                 f.offers.shows.map_or(Ok(()), |shows| tell(shows()))?;
                 let (fake, held) = (f.clone(), f.held_turn());
+                let steered = f.offers.steers.then(|| {
+                    let (end, ended) = oneshot::channel();
+                    let mut running = f.running.lock().unwrap();
+                    if let Some(earlier) = running.insert(session.to_string(), end) {
+                        let _ = earlier.send(());
+                    }
+                    ended
+                });
+                let (answering, answers) = (session.clone(), cx.clone());
                 cx.clone().spawn(async move {
                     if fake.offers.ask {
                         let call = s::ToolCallUpdateFields::new()
@@ -359,8 +414,22 @@ fn speak_v1(fake: Arc<Fake>) -> impl ConnectTo<Client> {
                             _ => "cancelled".into(),
                         });
                     }
-                    if let Some(held) = held {
-                        let _ = held.await;
+                    let ended_early = match (held, steered) {
+                        (Some(held), Some(steered)) => matches!(
+                            future::select(held, steered).await,
+                            future::Either::Right((Ok(()), _))
+                        ),
+                        (Some(held), None) => {
+                            let _ = held.await;
+                            false
+                        }
+                        (None, _) => false,
+                    };
+                    if fake.offers.steers && !ended_early {
+                        let words = format!("answer to {text}");
+                        let said =
+                            s::SessionUpdate::AgentMessageChunk(s::ContentChunk::new(words.into()));
+                        answers.send_notification(s::SessionNotification::new(answering, said))?;
                     }
                     let failure = fake.failure.lock().unwrap().take();
                     responder.respond_with_result(match failure {

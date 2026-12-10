@@ -30,12 +30,19 @@ import { LoadingState } from "../LoadingState";
 import { ViewErrorBoundary } from "../ViewErrorBoundary";
 import type { AgentPluginItem } from "./agent-plugins/types";
 import { useFormat, useT } from "@agent-hud/ui/format-context";
-import { pageGroups, sidebarPages, type AppExtensionPage } from "./pages";
+import {
+  groupTitle,
+  pageGroups,
+  sidebarPages,
+  type AppExtensionPage,
+} from "./pages";
 import { SettingsNavigation } from "./SettingsNavigation";
 import { GuideLayer } from "../guide/GuideLayer";
 import type { ProductGuide } from "../guide/plan";
 import { openSettingsSteps } from "../guide/steps";
 import type { SettingsPaneProps } from "./SettingsPrimitives";
+import { WindowCaption } from "../window-caption/WindowCaption";
+import { useOverlayScrollbars } from "../lib/use-overlay-scrollbars";
 
 // A resting HUD does not need the settings panes.
 const SettingsPane = lazy(() => import("../SettingsPanes"));
@@ -100,8 +107,15 @@ export function SettingsWindow({
     [extensionPages, t, language],
   );
   const [page, setPage] = useState<Page>("display");
-  // On Agents, the client whose page a link opened ("agents/claude").
+  // On Agents, the client whose page a link opened ("agents/claude"); on a
+  // product's page, the part of it a link named ("remote/browser").
   const [agent, setAgent] = useState<string | null>(null);
+  // Each visit to a page starts it afresh: choosing the page shown again
+  // (Quota, from one agent's quota) goes back to its list.
+  const [visit, setVisit] = useState(0);
+  // Thin scroll bars that show only while an area scrolls, as Statistics'.
+  const [windowRoot, setWindowRoot] = useState<HTMLDivElement | null>(null);
+  useOverlayScrollbars(windowRoot);
   // A page by id, or one agent's page; a product page that takes a built-in
   // page's place answers for it.
   const go = (id: string) => {
@@ -112,6 +126,7 @@ export function SettingsWindow({
     if (!allPages.some((item) => item.id === target)) return;
     setPage(target);
     setAgent(rest.join("/") || null);
+    setVisit((count) => count + 1);
   };
   // The running app's own version: a release is stamped with its version when
   // it is built (0.6.0-beta.1), which a product's front end cannot know.
@@ -143,7 +158,12 @@ export function SettingsWindow({
   return (
     <SettingsNavigation.Provider value={go}>
       <TooltipProvider delayDuration={400}>
-        <div className="apple-app" data-theme={theme}>
+        <div
+          ref={setWindowRoot}
+          className="apple-app overlay-scrollbars"
+          data-theme={theme}
+        >
+          <WindowCaption />
           <aside className="apple-sidebar">
             <div className="sidebar-drag-space" data-tauri-drag-region />
             <nav aria-label={t("Settings")}>
@@ -152,6 +172,11 @@ export function SettingsWindow({
                 if (!items.length) return null;
                 return (
                   <div className="sidebar-group" key={group}>
+                    {groupTitle(group, t) && (
+                      <div className="sidebar-group-title">
+                        {groupTitle(group, t)}
+                      </div>
+                    )}
                     {items.map((item) => {
                       const { id, label, icon: Icon, color } = item;
                       return (
@@ -223,11 +248,15 @@ export function SettingsWindow({
                 ) : (
                   // A page that fails to draw shows its error under its own
                   // header; the sidebar stays, and another page clears it.
-                  <ViewErrorBoundary key={page}>
+                  <ViewErrorBoundary key={`${page}:${visit}`}>
                     <Suspense fallback={null}>
                       {extensionPages
                         .find((item) => item.id === page)
-                        ?.render({ snapshot, request: extensionRequest })}
+                        ?.render({
+                          snapshot,
+                          request: extensionRequest,
+                          section: agent,
+                        })}
                       <SettingsPane
                         page={page}
                         settingsProps={settingsProps}

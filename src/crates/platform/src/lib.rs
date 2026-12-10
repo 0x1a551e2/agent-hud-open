@@ -6,10 +6,12 @@ pub use discovery::{discover_at, discover_clients_at};
 mod data_places;
 mod file_changes;
 pub mod home_folder;
+pub mod installs;
 pub mod instance;
 pub use file_changes::FileChanges;
 mod accounts;
 pub mod acp;
+pub mod brand;
 pub mod claude_plugin;
 pub mod client_features;
 pub mod clients;
@@ -19,6 +21,7 @@ pub mod delivery;
 pub mod hooks;
 pub mod hud_tools;
 pub mod json_text;
+pub mod kap;
 #[cfg(windows)]
 pub mod local_ipc;
 pub mod local_tools;
@@ -84,9 +87,17 @@ fn web_link(url: &str) -> Result<(), String> {
 /// A client's own command line (`claude`, `codex`), where the account readers
 /// find it: an app's bundled copy as well as one on PATH.
 pub fn client_executable(name: &str) -> Option<std::path::PathBuf> {
+    client_program(name).map(|program| program.path)
+}
+/// The same, with where it came from (`installs`): the host's Claude Code
+/// plugin and HUD tools setup run this copy.
+pub fn client_program(name: &str) -> Option<installs::Program> {
     let home = os::home_dir().ok()?;
     let env = std::env::vars().collect::<os::Environment>();
-    os::find_engine(&home, &env, name)
+    installs::programs(&home, &env, name)
+        .found
+        .into_iter()
+        .next()
 }
 use std::path::{Path, PathBuf};
 
@@ -169,6 +180,20 @@ impl NativePlatform {
                 target["id"].as_str().unwrap_or(""),
                 target["cwd"].as_str(),
             );
+        }
+        if target["kind"] == "deepseek-session" {
+            if let Some(url) = navigation::session_url(target) {
+                // The app whose host has the session open, when two run.
+                let channel = deepseek_plugin::DeepSeekChannel::new(
+                    deepseek_plugin::channel_directory(&self.data_dir()),
+                );
+                let host = channel.host(
+                    target["id"].as_str().unwrap_or(""),
+                    std::time::SystemTime::now(),
+                );
+                os::open_harness_url(&url, host)?;
+                return Ok(true);
+            }
         }
         if let Some(folder) = navigation::cursor_folder(target) {
             if os::open_folder_in_app(agent_hud_agents::cursor::BUNDLE, folder) {

@@ -11,15 +11,18 @@ use std::{
 impl AccountService {
     pub fn update_sources(&self, snapshot: &Value) {
         let account_homes = homes::configured(&self.context.home, &snapshot["settings"]);
-        let consent = snapshot["settings"][agent_hud_agents::copilot::account::CONSENT] == true;
-        if self.context.copilot_consent.swap(consent, Ordering::AcqRel) != consent {
+        for (provider, setting, flag) in self.context.consents() {
+            let consent = snapshot["settings"][setting] == true;
+            if flag.swap(consent, Ordering::AcqRel) == consent {
+                continue;
+            }
             let mut state = self
                 .shared
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            state.entries.remove("copilot");
-            state.force.insert("copilot".into());
+            state.entries.remove(provider);
+            state.force.insert(provider.into());
         }
         let relays: HashSet<String> = snapshot["settings"][agent_hud_agents::relays::CONSENT]
             .as_array()
@@ -46,6 +49,9 @@ impl AccountService {
                 .insert("relay".into());
         }
         self.update_quota_levels(&snapshot["settings"][agents::account::quota_reading::SETTING]);
+        self.update_quota_sources(&snapshot["settings"]);
+        self.update_paces(&snapshot["settings"][agents::account::pace::SETTING]);
+        self.update_routes(agents::access::route::all_on());
         let mut enabled: HashSet<String> = snapshot["providers"]
             .as_array()
             .into_iter()
@@ -148,11 +154,131 @@ impl AccountService {
             self.shared.wake.notify_all();
         }
         if state.enabled != enabled || state.running != running || state.finished != finished {
+            // A refresh asked for before an agent was turned off is not
+            // made when it is turned on again.
+            state.asked.retain(|provider| enabled.contains(provider));
             state.enabled = enabled;
             state.running = running;
             state.finished = finished;
             self.shared.wake.notify_all();
         }
+    }
+
+    /// An agent whose route changed (`agents::access::route`) is read again
+    /// at once, what the other route read dropped.
+    pub(super) fn update_routes(&self, routes: Vec<&'static agents::access::Route>) {
+        let changed: Vec<String> = {
+            let mut held = self
+                .context
+                .routes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = held
+                .iter()
+                .filter(|route| !routes.contains(route))
+                .chain(routes.iter().filter(|route| !held.contains(route)))
+                .map(|route| route.agent.to_owned())
+                .collect();
+            *held = routes;
+            changed
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for agent in changed {
+            state.entries.remove(agent.as_str());
+            // A refresh asked for on the other route is not made on this one.
+            state.asked.remove(&agent);
+            state.force.insert(agent);
+        }
+        self.shared.wake.notify_all();
+    }
+
+    /// Takes the engine or way chosen for each provider's quota
+    /// (`ways::SETTING`) and
+    /// the providers whose accounts show as one (`together::SETTING`). A
+    /// provider whose way changed is read again at once, what the other way
+    /// read dropped: none of it is shown under the new choice.
+    fn update_quota_sources(&self, settings: &Value) {
+        use agents::account::{together, ways};
+        let named = |facts: &&&agents::account::Provider, key: &str, value: &str| {
+            settings[key][facts.id] == value
+        };
+        *self
+            .context
+            .accounts_together
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = agents::ACCOUNTS
+            .iter()
+            .filter(|facts| named(facts, together::SETTING, together::MERGED))
+            .map(|facts| facts.id.to_owned())
+            .collect();
+        let chosen: HashMap<String, String> = agents::ACCOUNTS
+            .iter()
+            .filter_map(|facts| {
+                let kept = ways::kept(&settings[ways::SETTING], facts)?;
+                Some((facts.id.to_owned(), kept))
+            })
+            .collect();
+        let changed: Vec<String> = {
+            let mut held = self
+                .context
+                .quota_sources
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = held
+                .keys()
+                .chain(chosen.keys())
+                .filter(|provider| held.get(*provider) != chosen.get(*provider))
+                .cloned()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            *held = chosen;
+            changed
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for provider in changed {
+            state.entries.remove(provider.as_str());
+            state.force.insert(provider);
+        }
+        self.shared.wake.notify_all();
+    }
+
+    /// Takes the paces the settings name. The worker wakes to count the
+    /// next reading by them; none is dropped or made at once.
+    fn update_paces(&self, setting: &Value) {
+        let paces = agents::account::pace::paces(setting);
+        {
+            let mut held = self
+                .context
+                .paces
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *held == paces {
+                return;
+            }
+            *held = paces.clone();
+        }
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.paces = paces;
+        self.shared.wake.notify_all();
     }
 
     /// Takes the levels the settings name; the reader of an agent whose level

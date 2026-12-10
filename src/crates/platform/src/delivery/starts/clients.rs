@@ -1,6 +1,8 @@
 //! How each client starts a session: Claude Code as a background job, Codex
-//! as a new thread with its first message queued, Antigravity as a cascade
-//! on its language server or through its command line, DeepSeek Harness
+//! as a new thread whose first message goes the way any message does
+//! (`codex::hand`), Antigravity as a cascade
+//! on its language server or, while that is closed, as a headless run of its
+//! command line (`antigravity_cli`), DeepSeek Harness
 //! through Agent HUD's plugin in a running Harness host. And the models each
 //! one offers a new session (`delivery::models`).
 use super::super::process::StdioServer;
@@ -15,17 +17,19 @@ impl SessionStarts {
     ) -> Result<StartReceipt> {
         let executable = self
             .config
-            .claude_executable
-            .as_ref()
+            .claude()
             .ok_or_else(|| Failure::Unavailable("Claude Code executable".into()))?;
         let mut arguments = Vec::new();
         if let Some(model) = &request.model {
             arguments.extend(["--model".into(), model.clone()]);
         }
+        if let Some(level) = &request.permission {
+            arguments.extend(["--permission-mode".into(), level.clone()]);
+        }
         arguments.extend(["--bg".into(), "--".into(), request.text.clone()]);
         let output = self
             .runner
-            .run(&self.plan(executable, arguments, Some(folder), 30))?;
+            .run(&self.plan(&executable, arguments, Some(folder), 30))?;
         if output.timed_out {
             return Err(Failure::AcceptanceUncertain);
         }
@@ -63,7 +67,8 @@ impl SessionStarts {
                     state: "started".into(),
                     reason: None,
                     job_id: Some(job.into()),
-                    handoff_pending: self.desktop(Provider::Claude),
+                    handoff_pending: request.app == Some(StartApp::Desktop),
+                    permission: None,
                 });
             }
             std::thread::sleep(Duration::from_millis(250));
@@ -74,40 +79,20 @@ impl SessionStarts {
         &self,
         folder: &Path,
         request: &StartRequest,
-        project: Option<&str>,
+        project: Option<&codex::Project>,
     ) -> Result<StartReceipt> {
         let message_id = format!("agent-hud:{}", request.request_id);
-        if request.model.is_some() && !self.model_at_start(Provider::Codex) {
-            return Err(Failure::Unsupported(
-                "Codex's desktop app runs a new thread's first message in its own model".into(),
-            ));
-        }
-        if !self.desktop(Provider::Codex) {
-            if let Some(started) = codex::start_in_daemon(
-                &self.config.codex_data,
-                folder,
-                request,
-                &message_id,
-                Duration::from_secs(20),
-            ) {
-                return started;
-            }
-        }
         let executable = self
             .config
-            .codex_executable
-            .as_ref()
+            .codex()
             .ok_or_else(|| Failure::Unavailable("Codex executable".into()))?;
         let mut server = StdioServer::open(
-            executable,
+            &executable,
             &self.config.codex_data,
             &environment(&self.config),
             Duration::from_secs(20),
         )?;
-        let mut params = codex::thread_start(folder, request);
-        if let Some(project) = project {
-            params["projectId"] = serde_json::json!(project);
-        }
+        let params = codex::thread_start(folder, request, project);
         let value = server.mutation("thread/start", params)?;
         let id = value["thread"]["id"]
             .as_str()
@@ -130,19 +115,22 @@ impl SessionStarts {
                 server.mutation(method, params)
             })?;
             server.finish();
-            codex::queue_created(
-                &self
-                    .config
-                    .codex_queue()
-                    .ok_or_else(|| Failure::Unavailable("Codex executable".into()))?,
+            let mut route = self
+                .config
+                .codex_queue()
+                .ok_or_else(|| Failure::Unavailable("Codex executable".into()))?;
+            if let Some(folders) = &self.applications {
+                route.applications = folders.clone();
+            }
+            codex::hand(
+                &*self.runner,
+                &route,
                 &self.config.codex_data,
                 &id,
                 &request.text,
                 &message_id,
                 Duration::from_secs(20),
-            )?;
-            self.runner.open(&format!("codex://threads/wake/{id}"))?;
-            Ok(())
+            )
         })();
         Ok(StartReceipt {
             provider: Provider::Codex,
@@ -155,9 +143,14 @@ impl SessionStarts {
                 "uncertain"
             }
             .into(),
-            reason: result.err().map(|error: Failure| error.to_string()),
+            reason: match result {
+                Ok(codex::Handed::Queued(reason)) => reason,
+                Ok(codex::Handed::Running) => None,
+                Err(error) => Some(error.to_string()),
+            },
             job_id: None,
             handoff_pending: false,
+            permission: None,
         })
     }
     pub(super) fn start_antigravity(
@@ -165,6 +158,28 @@ impl SessionStarts {
         folder: &Path,
         request: &StartRequest,
     ) -> Result<StartReceipt> {
+        if self.agy_starts() && !self.antigravity_in_app(request) {
+            // Its command line's route: `agy acp`, which keeps the session
+            // apart from those the person's own `agy` runs, asks the person
+            // before a tool and takes a later message. The headless run
+            // only where Agent HUD cannot drive the server at all: it is
+            // chosen before anything is tried, never after a start that may
+            // have gone through.
+            self.agy()?;
+            if self.starts_over_acp(Provider::Antigravity) {
+                let started = self.start_over_acp(folder, request);
+                // A server older than is driven was told nothing, and is
+                // not tried again while it is that file: the headless run
+                // starts the session, as before there was this way.
+                let old = matches!(started, Err(Failure::Unsupported(_)))
+                    && self.acp_server_is_old(Provider::Antigravity);
+                if !old {
+                    return started;
+                }
+            }
+            let headless = self.start_antigravity_headless(folder, request);
+            return self.without_acp(Provider::Antigravity, headless);
+        }
         match antigravity::start_cascade(folder, request) {
             Ok(receipt) => Ok(receipt),
             // Its command line names models its own way: a named one is
@@ -174,12 +189,17 @@ impl SessionStarts {
                     "{reason}; a model can be named only while Antigravity runs"
                 )))
             }
+            // One of its apps alone chosen: its command line is not run.
+            Err(Failure::Unavailable(reason)) if super::antigravity_cli::antigravity_pinned() => {
+                Err(Failure::Unavailable(reason))
+            }
             Err(Failure::Unavailable(reason)) => {
-                let Some(executable) = self.config.antigravity_executable.as_ref() else {
+                // Closed on the language server's own route.
+                let Ok(executable) = self.agy() else {
                     return Err(Failure::Unavailable(reason));
                 };
                 let output = self.runner.run(&self.plan(
-                    executable,
+                    &executable,
                     vec![
                         "-p".into(),
                         request.text.clone(),
@@ -216,6 +236,7 @@ impl SessionStarts {
                     reason: None,
                     job_id: None,
                     handoff_pending: false,
+                    permission: None,
                 })
             }
             Err(error) => Err(error),
@@ -250,35 +271,33 @@ impl SessionStarts {
 
 impl SessionStarts {
     /// Whether a new session of `provider` can start in a named model here.
-    /// Codex's desktop app runs a new thread's first message (from Codex's
-    /// queue) in the model chosen in the app; only the shared command-line
-    /// daemon runs it in the model the thread was started with.
+    /// Codex runs a new thread's first message in the model of whichever
+    /// Codex takes it from the queue, so none is named. Claude
+    /// Code's background job runs the first turn in it, but the desktop app
+    /// then takes the session in (`handoff`) and runs every later turn in
+    /// the model chosen in the app.
     pub fn model_at_start(&self, provider: Provider) -> bool {
-        match provider {
-            Provider::Codex => codex::MODEL_AT_START && !self.desktop(Provider::Codex),
-            Provider::Claude | Provider::Antigravity | Provider::DeepSeek => true,
-            _ => false,
-        }
+        self.model_at_start_in(provider, self.desktop(provider))
     }
     /// Whether this start route lets a caller choose independent effort.
     pub fn effort_at_start(&self, provider: Provider) -> bool {
-        match provider {
-            Provider::DeepSeek => true,
-            Provider::Codex => self.model_at_start(provider),
-            _ => false,
-        }
+        self.effort_at_start_in(provider, self.desktop(provider))
     }
     /// The models `provider` offers now, asked of the client itself: Codex's
-    /// app-server, Antigravity's language server, Harness's plugin; Claude
-    /// Code has no list to ask, so its aliases.
+    /// app-server, Antigravity's language server or, while that is closed,
+    /// its command line, Harness's plugin; Claude Code has no list to ask, so
+    /// its aliases.
     pub fn models(&self, provider: Provider) -> Result<models::Models> {
         if let Some(rule) = closed_entirely(self.access, provider, Use::Models) {
-            return Err(Failure::Unsupported(closed_notice(rule)));
+            return Err(Failure::Unsupported(closed_notice(self.access, rule)));
         }
         match provider {
             Provider::Claude => Ok(claude::models(&self.config.claude_config)),
             Provider::Codex => codex::models(&self.config),
-            Provider::Antigravity => antigravity::models(),
+            // The list of whichever starts a new session.
+            Provider::Antigravity if !self.agy_starts() => antigravity::models(),
+            Provider::Antigravity => self.antigravity_cli_models(),
+            Provider::Kimi => super::acp::kimi_models(&self.config.home),
             Provider::DeepSeek => self
                 .deepseek
                 .as_ref()

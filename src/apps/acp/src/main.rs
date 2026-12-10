@@ -7,10 +7,13 @@
 //! goes to the person through the app. Session updates are read only as far
 //! as a turn's end; Agent HUD reads the agents' own logs for the rest.
 //! Standard error says what failed, never a prompt's words.
+mod about;
 mod agents;
 mod events;
 mod link;
+mod lock;
 mod serve;
+mod steer;
 #[cfg(test)]
 mod tests;
 mod turns;

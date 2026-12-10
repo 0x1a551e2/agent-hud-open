@@ -5,23 +5,40 @@
 pub mod acp;
 mod antigravity;
 mod asked;
+mod choices;
 mod claude;
 mod codex;
+mod controls;
+pub use controls::{Holding, TurnControls};
+/// Codex with one engine alone chosen (agents `brand::Choice`).
+#[path = "codex/chosen.rs"]
+mod codex_chosen;
+/// The engine the person chose alone for Codex, where one is.
+pub fn codex_pinned() -> Option<agent_hud_agents::brand::Kind> {
+    codex_chosen::pinned()
+}
 mod deepseek;
 mod files;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 mod handoffs;
 mod journal;
+pub mod kap;
 pub mod models;
 pub mod process;
 mod provider;
+mod reach;
 mod sending;
+mod way;
+/// Whether a phone may continue an agent's sessions, by its brand.
+pub use crate::brand::phone_continues as brand_phone_continues;
 mod service;
 mod setup;
 mod starts;
+mod take_back;
 mod targets;
 pub mod undelivered;
+pub mod uploads;
 // What sending and starting need from the operating system: private files
 // and folders, where apps and command lines are installed, and how a client
 // link opens. macOS and Linux share `unix.rs`.
@@ -41,6 +58,7 @@ pub use antigravity::{
     desktop_installed as antigravity_desktop_installed, AntigravityTransport,
     NativeAntigravityTransport,
 };
+pub use choices::MessageChoices;
 pub use claude::ClaudeChannel;
 pub use codex::{
     desktop_installed as codex_desktop_installed,
@@ -56,7 +74,8 @@ use serde::{Deserialize, Serialize};
 pub use service::hook_session_key;
 use service::valid_session_id;
 pub use starts::{
-    ClaudeMove, HandoffCheck, SessionStarts, StartConfig, StartOffer, StartReceipt, StartRequest,
+    installed_agy, AppChoices, ClaudeMove, ClientChoices, HandoffCheck, KeptRefusal,
+    PermissionLevel, SessionStarts, StartApp, StartConfig, StartOffer, StartReceipt, StartRequest,
 };
 use std::{
     collections::HashMap,
@@ -64,6 +83,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+pub use take_back::TakenBack;
 pub use targets::{takes_messages_on, Capability, ReachableTarget};
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -102,16 +122,17 @@ impl From<std::io::Error> for Failure {
 
 /// Why a message does not go into a Claude Code session: the "Send
 /// messages" switch on its Agent HUD plugin's row is off.
-pub const CLAUDE_MESSAGES_OFF: &str = "Sending messages to Claude Code is off (Settings → Agents)";
+pub const CLAUDE_MESSAGES_OFF: &str =
+    "Sending messages to Claude Code is off (Settings → Messages)";
 /// The same, for a DeepSeek Harness session.
 pub const DEEPSEEK_MESSAGES_OFF: &str =
-    "Sending messages to DeepSeek Harness is off (Settings → Agents)";
+    "Sending messages to DeepSeek Harness is off (Settings → Messages)";
 
 /// Why a steer that names no turn was refused: the session has no turn in
 /// progress, so nothing was sent.
 pub const NO_TURN_TO_STEER: &str = "No turn is in progress to steer";
 
-pub use agent_hud_agents::access::{Access, Basis, By, Closed, Use};
+pub use agent_hud_agents::access::{route, Access, Basis, By, Closed, Route, Use, Why};
 use asked::{check_open, closed_entirely, closed_for_all, closed_notice};
 pub use asked::{closed, Asked};
 pub use provider::{wakes_idle, Abilities, Client, Idle, Provider, Starts, Takes};
@@ -178,6 +199,25 @@ pub struct SendRequest {
     /// one with a message do (`models::per_message`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The thinking level the session runs at from these words on, where
+    /// the route this message takes applies one (`LocalClients::message_choices`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// A permission level the client offers (`SessionStarts::permission_levels`),
+    /// from these words on, where the route applies one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+    /// Pictures that go with the words, as files on this computer, where the
+    /// route takes them as pictures; their paths are in `text` too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<PathBuf>,
+}
+impl SendRequest {
+    /// Whether it names a thinking level or permission level, which only some
+    /// routes apply (`LocalClients::message_choices`).
+    pub fn sets_session(&self) -> bool {
+        self.reasoning_effort.is_some() || self.permission.is_some()
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -219,8 +259,17 @@ pub struct LocalClients {
     /// The clients driven through their ACP servers; none, and an idle
     /// session of theirs waits for its next turn's end (`acp::AcpDriver`).
     acp: Option<acp::AcpDriver>,
+    /// Kimi Code's KAP server; where it is set, Kimi's idle sessions are
+    /// opened through it and never over ACP (`kap::KapDriver`).
+    kap: Option<kap::KapDriver>,
     /// What Agent HUD has closed; tests of closed code open it.
     access: Access,
+    /// Each session's permission level as Agent HUD set it, by client and
+    /// session: at its start, or with a message since (`permission_mode`).
+    modes: Mutex<HashMap<(Provider, String), String>>,
+    /// The receipt files read so far, as they stood when read: each is read
+    /// again only once it changed (`journal::Known`).
+    known: Mutex<journal::Known>,
 }
 
 pub(crate) fn valid_name(value: &str) -> bool {

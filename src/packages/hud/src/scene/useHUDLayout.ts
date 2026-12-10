@@ -16,8 +16,8 @@ import { SIMPLE_EDGE_MARGIN, surfaceBorder } from "./simple-panel";
 import { useNotchGeometry } from "./NotchSurface";
 import { useRequestDelivery } from "./request-delivery";
 import { snapshotLanguage } from "@agent-hud/ui/format";
-import { hudGround } from "./hud-ground";
-export { hudGround } from "./hud-ground";
+import { hudLook } from "./hud-ground";
+export { HUD_FONT, hudGround } from "./hud-ground";
 
 export interface UseHUDLayoutArgs {
   config: HUDConfig;
@@ -71,12 +71,9 @@ export function useHUDLayout({
   const endRects = dockEnds(strip, edge, config, metrics, screen, ends.counts);
   // A card an end opens comes out of that end, not out of its agent's mark.
   const fromEnd = ends.view ? endRects[ends.view] : undefined;
-  const light =
-    config.appearance === "light" ||
-    (config.appearance === "system" && systemLight);
-  const { fill, outline, shadow } = hudGround(
-    light,
-    1 - config.solidTransparency,
+  const { light, dockLight, fill, outline, shadow } = hudLook(
+    config,
+    systemLight,
   );
 
   // The agent the card is for: the sender of the event on show, otherwise the hovered mark. A dock never gives
@@ -93,11 +90,12 @@ export function useHUDLayout({
 
   const delivery = useRequestDelivery(snapshot, request, focusedVendor?.key);
 
-  // The inspector, like a message, is a card of its own beside the dock;
-  // only the notch grows it out of itself.
+  // The inspector and the messages not delivered, like a message, are a card
+  // of their own beside the dock; only the notch grows it out of itself.
+  const endPanel = ends.view === "clip" || ends.view === "held";
   const detached =
     config.mode !== "notch" &&
-    Boolean(focusedVendor || standaloneAlert || ends.view === "clip");
+    Boolean(focusedVendor || standaloneAlert || endPanel);
   const peek = Boolean(
     open && detached && !pinned && !standaloneAlert && focusedVendor,
   );
@@ -110,26 +108,26 @@ export function useHUDLayout({
     ? HUD_METRICS.expandedFlare
     : HUD_METRICS.collapsedFlare;
   const flared = !detached && config.mode !== "simple";
-  // The inspector keeps narrow; out of the notch it is a card beside the
-  // dock, at any edge.
+  // An end's own panel keeps narrow; out of the notch it is a card beside
+  // the dock, at any edge.
   // The frame's outline, inside its width and height (border-box).
   const border = surfaceBorder(config.mode, detached, simplePeek);
-  const fullWidth =
-    ends.view === "clip"
-      ? 380 + (detached || horizontal(edge) ? 0 : metrics.width + 12)
-      : standaloneAlert
-        ? 470
-        : focusedVendor
-          ? Math.max(440, config.panelWidth - 100)
-          : !horizontal(edge) && !detached
-            ? Math.min(
-                screen.width - 16,
-                Math.max(
-                  config.panelWidth,
-                  404 + metrics.width + 12 + surfaceFlare + 16,
-                ),
-              )
-            : config.panelWidth;
+  const fullWidth = endPanel
+    ? (ends.view === "held" ? 440 : 380) +
+      (detached || horizontal(edge) ? 0 : metrics.width + 12)
+    : standaloneAlert
+      ? 470
+      : focusedVendor
+        ? Math.max(440, config.panelWidth - 100)
+        : !horizontal(edge) && !detached
+          ? Math.min(
+              screen.width - 16,
+              Math.max(
+                config.panelWidth,
+                404 + metrics.width + 12 + surfaceFlare + 16,
+              ),
+            )
+          : config.panelWidth;
   // On a side edge the line starts behind the dock, so it reads as the dock growing; that side carries no text.
   const peekTuck =
     simplePeek && !horizontal(edge) ? Math.round(strip.width / 2) : 0;
@@ -151,7 +149,12 @@ export function useHUDLayout({
     ? { top: end, right: side, bottom: end, left: side }
     : config.mode === "notch"
       ? {
-          top: 32 + (config.hasNotch && light ? 14 : 0),
+          // Below a hardware notch's row, whatever the look: the row is as
+          // tall as the notch, and a see-through ground shows the first cards
+          // reaching into it.
+          top: config.hasNotch
+            ? Math.max(32 + (light ? 14 : 0), Math.ceil(config.notchHeight) + 8)
+            : 32,
           right: side,
           bottom: end,
           left: side,
@@ -294,6 +297,7 @@ export function useHUDLayout({
     endRects,
     grab,
     light,
+    dockLight,
     fill,
     outline,
     shadow,

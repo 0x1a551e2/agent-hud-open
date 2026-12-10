@@ -1,9 +1,7 @@
 //! The folder the plugin and the app share: check-ins and words for a
 //! session, the notes that name a call's session, and the module itself.
 use super::{file_name, CALL_LIFETIME, SCRIPT, STEER_LIFETIME};
-use crate::claude_plugin::{
-    file_age, millis, valid_name, write_json, ClaudeChannel, PromptState, Refusal,
-};
+use crate::claude_plugin::{file_age, millis, valid_name, write_json, ClaudeChannel, Refusal};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -19,7 +17,7 @@ const LEFTOVER_LIFETIME: Duration = Duration::from_secs(86_400);
 #[derive(Clone, Debug)]
 pub struct DeepSeekChannel {
     pub(super) directory: PathBuf,
-    prompts: ClaudeChannel,
+    pub(super) prompts: ClaudeChannel,
 }
 
 impl DeepSeekChannel {
@@ -81,20 +79,50 @@ impl DeepSeekChannel {
         text: &str,
         now: SystemTime,
     ) -> Result<(), Refusal> {
+        self.leave_for_turn(session, id, text, "steer", None, now)
+    }
+
+    /// Leaves a stop for `session`'s turn in progress, under the caller's
+    /// identity `id`, with the same lifetime as a steer: the plugin ends the
+    /// turn through Harness's own `cancel` and writes back the turn it
+    /// stopped, or refuses when no turn runs (`outcome`). With `turn` named
+    /// it stops only that turn, and refuses when another one runs. Only a
+    /// plugin whose `channel_version` says so takes one.
+    pub fn leave_stop(
+        &self,
+        session: &str,
+        id: &str,
+        turn: Option<&str>,
+        now: SystemTime,
+    ) -> Result<(), Refusal> {
+        self.leave_for_turn(session, id, "", "stop", turn, now)
+    }
+
+    fn leave_for_turn(
+        &self,
+        session: &str,
+        id: &str,
+        text: &str,
+        mode: &str,
+        turn: Option<&str>,
+        now: SystemTime,
+    ) -> Result<(), Refusal> {
         let file = self.prompts.prompt(session, id)?;
         if file.exists() {
             return Err(Refusal::IdentityConflict);
         }
         let at = millis(now);
-        write_json(
-            &file,
-            &json!({"id":id,"text":text,"at":at,"expiresAt":at.saturating_add(STEER_LIFETIME.as_millis() as u64),"asUser":false,"mode":"steer"}),
-        )
+        let mut prompt = json!({"id":id,"text":text,"at":at,"expiresAt":at.saturating_add(STEER_LIFETIME.as_millis() as u64),"asUser":false,"mode":mode});
+        if let Some(turn) = turn {
+            prompt["turn"] = json!(turn);
+        }
+        write_json(&file, &prompt)
     }
 
     /// What the plugin wrote back for the words `id` left for `session`:
     /// `takenAt`, then `steeredInto` (the turn a steer went into) with
-    /// `startedAt`, or `refused`, or `expiredAt`. None when there is no file.
+    /// `startedAt`, or `stopped` (the turn a stop ended) with `stoppedAt`,
+    /// or `refused`, or `expiredAt`. None when there is no file.
     pub fn outcome(&self, session: &str, id: &str) -> Result<Option<Value>, Refusal> {
         match fs::read(self.prompts.prompt(session, id)?) {
             Ok(data) => serde_json::from_slice(&data)
@@ -103,6 +131,24 @@ impl DeepSeekChannel {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// The process id of the Harness host that has `session` open: the one
+    /// it checked in from lately, while it has not ended. A desktop app's
+    /// host runs as the app's own program, so this names which app it is.
+    pub fn host(&self, session: &str, now: SystemTime) -> Option<u32> {
+        let at = self.last_check_in(session)?;
+        if now.duration_since(at).unwrap_or_default() >= crate::claude_plugin::CHECK_IN_LIFETIME {
+            return None;
+        }
+        let data = fs::read(
+            self.directory
+                .join("sessions")
+                .join(format!("{session}.json")),
+        )
+        .ok()?;
+        let value: Value = serde_json::from_slice(&data).ok()?;
+        u32::try_from(value["host"].as_u64()?).ok()
     }
 
     /// The channel version of the plugin `session` last checked in from:
@@ -127,21 +173,6 @@ impl DeepSeekChannel {
     /// starts with a slash. Returns its identity.
     pub fn hand(&self, session: &str, text: &str, now: SystemTime) -> Result<String, Refusal> {
         self.prompts.hand(session, text, now)
-    }
-
-    /// How the words `id` left for `session` stand.
-    pub fn state(
-        &self,
-        session: &str,
-        id: &str,
-        now: SystemTime,
-    ) -> Result<Option<(PromptState, Option<String>)>, Refusal> {
-        self.prompts.state(session, id, now)
-    }
-
-    /// Asks the plugin not to submit `id`.
-    pub fn cancel(&self, session: &str, id: &str) -> Result<PromptState, Refusal> {
-        self.prompts.cancel(session, id)
     }
 
     /// The session calling `tool` with `arguments` in the Harness host whose

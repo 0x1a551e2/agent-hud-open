@@ -103,6 +103,9 @@ impl AgentHudCore {
         })?;
 
         let mut logs = HashMap::<PathBuf, Log>::new();
+        // Each session log as the ledger holds it before this page: a page
+        // that leaves one as it was does not write it again.
+        let mut stored = HashMap::<PathBuf, String>::new();
         let mut reset_contributions = HashSet::<PathBuf>::new();
         let mut superseded = HashSet::<PathBuf>::new();
         let mut mappings = Vec::<(String, String, PathBuf, Option<String>)>::new();
@@ -117,7 +120,11 @@ impl AgentHudCore {
             };
             if !logs.contains_key(&key) {
                 let log = if self.logs.contains_key(&key) {
-                    self.load_parser(&key)?.0
+                    let log = self.load_parser(&key)?.0;
+                    if let Ok(payload) = serde_json::to_string(&log) {
+                        stored.insert(key.clone(), payload);
+                    }
+                    log
                 } else {
                     let mut log = Log::new(key.clone(), stamp.source);
                     log.id = record.id.clone();
@@ -253,16 +260,21 @@ impl AgentHudCore {
         checkpoint.offset = if complete { stamp.length } else { 0 };
         checkpoint.length = stamp.length;
         checkpoint.modified = stamp.modified;
+        if reader.is_some() {
+            if let Ok(meta) = std::fs::metadata(path) {
+                checkpoint.source_state["dbLength"] = json!(meta.len());
+            }
+        }
 
         self.write_database_page(
             logs,
+            stored,
             checkpoint,
             reset_contributions,
             superseded,
             mappings,
             budget,
         )?;
-        self.sync_from_database()?;
         if complete {
             self.reads.pending.remove(path);
             self.reads.forced.remove(path);

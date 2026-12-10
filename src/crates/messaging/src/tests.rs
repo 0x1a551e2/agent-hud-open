@@ -40,12 +40,9 @@ fn compressed(session: &str) -> bool {
     session.starts_with("deepseek:")
 }
 
-/// A Codex that queues what it is given and remembers it. A steer goes into
-/// its turn in progress, unless it has none (`.1`, idle): then nothing goes in.
-/// With `.2`, nothing that takes a steer answers, as with the current
-/// desktop app (#178).
+/// A Codex that queues what it is given and remembers it.
 #[derive(Default)]
-struct Codex(Mutex<Vec<SendRequest>>, AtomicBool, AtomicBool);
+struct Codex(Mutex<Vec<SendRequest>>);
 impl CodexTransport for Codex {
     fn deliver(
         &self,
@@ -55,14 +52,9 @@ impl CodexTransport for Codex {
         _timeout: Duration,
     ) -> delivery::Result<Receipt> {
         self.0.lock().unwrap().push(request.clone());
-        let steer = request.operation == Operation::Steer;
-        if steer && self.2.load(AtomicOrdering::SeqCst) {
-            return Err(delivery::Failure::Unavailable("Native owner socket".into()));
-        }
-        if steer && self.1.load(AtomicOrdering::SeqCst) {
-            return Err(delivery::Failure::Rejected(
-                delivery::NO_TURN_TO_STEER.into(),
-            ));
+        // An app that does not answer in time may have taken it.
+        if request.text.contains("a slow app") {
+            return Err(delivery::Failure::TimedOut);
         }
         Ok(Receipt {
             provider: Provider::Codex,
@@ -70,21 +62,16 @@ impl CodexTransport for Codex {
             thread_id: target.thread_id.clone(),
             request_id: request.request_id.clone(),
             client_request_id: format!("agent-hud:{}", request.request_id),
-            turn_id: steer.then(|| "turn-in-progress".into()),
+            turn_id: None,
             owner_client_id: None,
-            state: if steer {
-                DeliveryState::Steered
-            } else {
-                DeliveryState::Queued
-            },
+            state: DeliveryState::Queued,
             at_ms: 0,
             // No app has the thread open when the words say so (Open #154).
-            reason: (!steer && request.text.contains("closed thread"))
+            reason: request
+                .text
+                .contains("closed thread")
                 .then(|| "Queued until Codex opens the thread".into()),
         })
-    }
-    fn steer_owner(&self, _data: &Path) -> bool {
-        !self.2.load(AtomicOrdering::SeqCst)
     }
 }
 
@@ -101,6 +88,10 @@ impl AntigravityTransport for Antigravity {
     ) -> delivery::Result<Receipt> {
         if self.uncertain {
             return Err(delivery::Failure::AcceptanceUncertain);
+        }
+        // Antigravity's own refusal, or what an older Agent HUD called one.
+        if request.text.contains("lost connection") {
+            return Err(delivery::Failure::Rejected("lost connection".into()));
         }
         Ok(Receipt {
             provider: Provider::Antigravity,
@@ -497,6 +488,7 @@ impl World {
             .with_deepseek_channel(Some(fixture.root.join("deepseek-channel")))
             .with_antigravity_transport(Arc::new(Antigravity { uncertain }))
             .with_acp(kimi)
+            .with_kap(kimi_kap(fixture, access))
             .with_access(access),
         );
         let follow = followed.clone();
@@ -522,6 +514,7 @@ impl World {
                 starts
                     .with_deepseek_channel(clients.deepseek_channel())
                     .with_acp(clients.acp())
+                    .with_kap(clients.kap())
                     .with_access(access)
             },
             Arc::new(move |receipt| follow.lock().unwrap().push(receipt)),
@@ -552,6 +545,11 @@ impl World {
             br#"{"at":1}"#,
         )
         .unwrap();
+    }
+    /// Claude Code's plugin submitted the message `id` in `session`.
+    fn plugin_began(&self, session: &str, id: &str) {
+        let file = self.channel.join(format!("prompts/{session}/{id}.json"));
+        std::fs::write(file, br#"{"takenAt":1,"startedAt":2}"#).unwrap();
     }
     /// A DeepSeek Harness session in the same project, whose Agent HUD
     /// plugin checked in just now under Harness's own id.
@@ -842,7 +840,7 @@ fn a_queued_message_that_waits_for_its_thread_to_open_says_so() {
 }
 
 #[test]
-fn the_group_lists_its_five_tools_only_while_it_is_on() {
+fn the_group_lists_its_six_tools_only_while_it_is_on() {
     assert_eq!(
         Messaging::tools(&Preferences::default()),
         json!({"tools":[]})
@@ -863,7 +861,8 @@ fn the_group_lists_its_five_tools_only_while_it_is_on() {
             "list_models",
             "send_message",
             "start_session",
-            "list_sent_messages"
+            "list_sent_messages",
+            "get_replies"
         ]
     );
     for tool in Messaging::tools(&Preferences {
@@ -896,7 +895,8 @@ fn start_session_offers_the_open_clients_the_table_lets_agents_start() {
         .filter(|p| {
             Access::BUILT_IN
                 .closed(p.as_str(), Use::Starts, By::Agent)
-                .is_none()
+                // One the person can open is there, and says it is off.
+                .is_none_or(|rule| !rule.opened_by.is_empty())
         })
         .map(|p| json!(p.as_str()))
         .collect::<Vec<_>>();
@@ -972,7 +972,7 @@ fn while_the_switch_is_off_every_call_is_refused_saying_where_to_turn_it_on() {
     assert!(answer["reason"]
         .as_str()
         .unwrap()
-        .contains("Settings → Agents"));
+        .contains("Settings → Messages"));
     assert!(world.codex.0.lock().unwrap().is_empty());
 }
 
@@ -1012,8 +1012,9 @@ fn list_sessions_shows_main_claude_and_codex_sessions_and_who_takes_a_message() 
         .contains("/reload-plugins"));
     assert_eq!(row(CODEX)["self"], true);
     assert_eq!(row(CLAUDE)["self"], false);
-    // No Codex app in this home and the thread is not open: it waits in the queue.
-    assert_eq!(row(CODEX)["reachable"], Value::Null);
+    // No Codex app in this home and the thread is not open: it runs in
+    // Codex's command line.
+    assert_eq!(row(CODEX)["reachable"], true);
     assert_eq!(list["passLimit"], 10);
     assert_eq!(
         list["startFolders"]["claude"]["folders"],
@@ -1038,8 +1039,7 @@ fn a_codex_thread_some_app_has_open_takes_a_message_and_one_nobody_has_open_is_w
         .clone();
     assert_eq!(codex["reachable"], true);
     assert!(codex["reason"].as_str().unwrap().contains("open"));
-    // Open in an app, but with no command line and no shared daemon,
-    // nothing can queue it (issue #6: ChatGPT's Codex, no codex on PATH).
+    // Open in an app, but with no Codex to run, nothing can queue it.
     world.messaging.places.codex_command = false;
     let list = world.call(Some(("claude", CLAUDE)), "list_sessions", json!({}));
     let codex = list["sessions"]
@@ -1050,9 +1050,23 @@ fn a_codex_thread_some_app_has_open_takes_a_message_and_one_nobody_has_open_is_w
         .unwrap()
         .clone();
     assert_eq!(codex["reachable"], false);
-    assert!(codex["reason"].as_str().unwrap().contains("command line"));
+    assert!(codex["reason"]
+        .as_str()
+        .unwrap()
+        .contains("No Codex was found"));
     world.messaging.places.codex_command = true;
     lock.unlock().unwrap();
+    // Nothing holds it and no Codex app is here: it runs in the background.
+    let list = world.call(Some(("claude", CLAUDE)), "list_sessions", json!({}));
+    let codex = list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == CODEX)
+        .unwrap()
+        .clone();
+    assert_eq!(codex["reachable"], true);
+    assert!(codex["reason"].as_str().unwrap().contains("background"));
     world.fixture.install("ChatGPT.app", false, true);
     let list = world.call(Some(("claude", CLAUDE)), "list_sessions", json!({}));
     let codex = list["sessions"]
@@ -1086,7 +1100,7 @@ fn a_labelled_message_names_its_sender_and_says_how_to_reply_and_waits_in_the_qu
     let first = sent.text.lines().next().unwrap();
     assert_eq!(
         first,
-        format!("[Agent HUD · from Claude Code · Fix the login · {id} · sender {CLAUDE}]")
+        format!("[Agent HUD · from Claude Code · {id} · sender {CLAUDE}]")
     );
     assert!(sent.text.contains(&text), "the text goes whole");
     // Codex names agent-hud's tool with an underscore.
@@ -1101,7 +1115,7 @@ fn chinese_labels_follow_the_app_language() {
     let id = answer["id"].as_str().unwrap();
     let sent = world.codex.0.lock().unwrap()[0].text.clone();
     assert!(sent.starts_with(&format!(
-        "[Agent HUD · 来自 Claude Code · Fix the login · {id} · 发送方 {CLAUDE}]"
+        "[Agent HUD · 来自 Claude Code · {id} · 发送方 {CLAUDE}]"
     )));
     assert!(sent.ends_with(&format!("做完后用 agent-hud 的 MCP 工具 mcp__agent_hud__send_message 回复，reply_to: {id}，只说一句“完成”也行；回复会作为一条消息送到发件方。")), "{sent}");
 }
@@ -1310,13 +1324,12 @@ fn a_claude_session_gets_it_through_the_plugin_folder() {
     assert!(left["text"]
         .as_str()
         .unwrap()
-        .starts_with("[Agent HUD · from Codex · Review · "));
+        .starts_with("[Agent HUD · from Codex · "));
     assert_eq!(left["asUser"], false);
-    // "Send messages" off on the plugin's row: refused, saying where.
+    // "Send messages" off on the plugin's row: not sent, saying where.
     world.snapshot["settings"]["claudeMessages"] = json!(false);
     let answer = world.send(("codex", CODEX), QUIET, "Run the tests");
-    assert_eq!(answer["state"], "refused");
-    assert_eq!(answer["reason"], CLAUDE_MESSAGES_OFF);
+    waits(&answer, CLAUDE_MESSAGES_OFF);
 }
 
 #[test]
@@ -1339,9 +1352,11 @@ fn what_cannot_take_a_message_is_refused_with_the_reason() {
         assert_eq!(answer["state"], "refused", "{to} {text}");
         assert!(answer["reason"].as_str().unwrap().contains(why), "{answer}");
     }
-    // Not checked in: the plugin is not loaded there.
+    assert_eq!(world.messaging.journal.messages().count(), 0);
+    // Not checked in: the plugin is not loaded there. That is nothing its
+    // sender can put right, so it waits for the person.
     let answer = world.send(("claude", CLAUDE), QUIET, "Hi");
-    assert_eq!(answer["state"], "refused");
+    waits(&answer, "/reload-plugins");
     let answer = world.call(
         Some(("claude", CLAUDE)),
         "send_message",
@@ -1406,7 +1421,7 @@ fn a_deepseek_harness_session_takes_a_message_through_its_plugin_and_its_answer_
         serde_json::from_slice(&std::fs::read(world.harness_prompt(&id)).unwrap()).unwrap();
     let delivered = left["text"].as_str().unwrap().to_owned();
     assert!(delivered.starts_with(&format!(
-        "[Agent HUD · from Claude Code · Fix the login · {id} · sender {CLAUDE}]"
+        "[Agent HUD · from Claude Code · {id} · sender {CLAUDE}]"
     )));
     assert!(delivered.ends_with(&format!("When you finish, reply with agent-hud's MCP tool mcp__agent-hud__send_message, reply_to: {id}, even if only to say done: your reply reaches the sender as a message.")), "{delivered}");
     // Its compressed log's tail marks where it ended: the answer is after.
@@ -1471,7 +1486,7 @@ fn a_deepseek_harness_session_sends_under_its_own_id_and_the_passes_count() {
     .unwrap();
     let delivered = left["text"].as_str().unwrap().to_owned();
     assert!(delivered.starts_with(&format!(
-        "[Agent HUD · from DeepSeek Harness · Port the parser · {first_id} · sender {HARNESS}]"
+        "[Agent HUD · from DeepSeek Harness · {first_id} · sender {HARNESS}]"
     )));
     // Claude's turn began with it; its reply goes back to the Harness session.
     world.transcripts.prompt(QUIET, "q1", &delivered);
@@ -1652,14 +1667,13 @@ fn a_deepseek_harness_reply_to_a_start_or_a_message_settles_it() {
 }
 
 #[test]
-fn a_deepseek_harness_session_is_refused_without_its_plugin_or_switch() {
+fn a_message_to_a_harness_session_without_its_plugin_or_switch_waits() {
     let mut world = World::on();
     world.harness();
     // "Send messages" off on its plugin's row.
     world.snapshot["settings"]["deepseekMessages"] = json!(false);
     let answer = world.send(("claude", CLAUDE), HARNESS, "Hi");
-    assert_eq!(answer["state"], "refused");
-    assert_eq!(answer["reason"], DEEPSEEK_MESSAGES_OFF);
+    waits(&answer, DEEPSEEK_MESSAGES_OFF);
     world.snapshot["settings"]["deepseekMessages"] = json!(true);
     // The session closed: its plugin ended the check-in.
     std::fs::write(
@@ -1678,9 +1692,8 @@ fn a_deepseek_harness_session_is_refused_without_its_plugin_or_switch() {
         .unwrap()
         .clone();
     assert_eq!(row["reachable"], false);
-    let answer = world.send(("claude", CLAUDE), HARNESS, "Hi");
-    assert_eq!(answer["state"], "refused");
-    assert!(answer["reason"].as_str().unwrap().contains("not running"));
+    let answer = world.send(("claude", CLAUDE), HARNESS, "Are you there?");
+    waits(&answer, "not running");
     assert!(!world.harness_channel.join("prompts").exists());
 }
 
@@ -1812,7 +1825,7 @@ fn passes_count_while_messages_wake_each_other_and_stop_at_the_limit() {
     )
     .unwrap();
     assert!(left["text"].as_str().unwrap().starts_with(&format!(
-        "[Agent HUD · from Codex · Review · {second_id} · sender {CODEX} · re {first_id}]"
+        "[Agent HUD · from Codex · {second_id} · sender {CODEX} · re {first_id}]"
     )));
     // Claude's next turn began with Codex's reply: pass 3.
     world
@@ -1824,14 +1837,7 @@ fn passes_count_while_messages_wake_each_other_and_stop_at_the_limit() {
     let delivered = world.codex.0.lock().unwrap()[1].text.clone();
     world.transcripts.prompt(CODEX, "x2", &delivered);
     let fourth = world.send(("codex", CODEX), CLAUDE, "Looks good");
-    assert_eq!(fourth["state"], "refused");
-    assert!(
-        fourth["reason"]
-            .as_str()
-            .unwrap()
-            .contains("3 times in a row"),
-        "{fourth}"
-    );
+    waits(&fourth, "3 times in a row");
     // The user types in Codex: its next message starts a new chain.
     world
         .transcripts
@@ -1917,7 +1923,7 @@ fn as_the_user_a_message_still_counts_because_agent_hud_knows_its_own_words() {
     world.send(("claude", CLAUDE), CODEX, "Review this");
     world.transcripts.prompt(CODEX, "x1", "Review this");
     let answer = world.send(("codex", CODEX), CLAUDE, "Done");
-    assert_eq!(answer["state"], "refused", "{answer}");
+    waits(&answer, "1 times in a row");
 }
 
 #[test]
@@ -1994,8 +2000,11 @@ fn start_session_opens_in_the_callers_project_and_its_first_answer_is_read_like_
     // The desktop app is not installed here: nothing to move into it.
     assert!(world.followed.lock().unwrap().is_empty());
     let call = world.fixture.fake.calls.lock().unwrap()[0].clone();
+    // A start that names no level runs in Claude Code's own default.
+    assert_eq!(call[..2], ["--permission-mode", "default"]);
+    let call = call[2..].to_vec();
     assert_eq!(call[0], "--bg");
-    assert!(call[2].starts_with("[Agent HUD · from Claude Code · Fix the login · m-"));
+    assert!(call[2].starts_with("[Agent HUD · from Claude Code · m-"));
     assert!(call[2].contains("Run the whole suite"));
     let id = started["id"].clone();
     let first = call[2].clone();
@@ -2088,15 +2097,23 @@ fn a_client_failure_reads_plainly() {
 }
 
 #[test]
-fn a_session_that_cannot_take_it_now_is_refused_before_anything_is_journaled() {
+fn a_message_its_session_cannot_take_now_is_kept_before_any_client_is_asked() {
     let mut world = World::on();
     let answer = world.send(("codex", CODEX), QUIET, "Are you there?");
-    assert_eq!(answer["state"], "refused");
-    assert!(answer["id"].is_null(), "{answer}");
-    assert!(answer["reason"]
-        .as_str()
-        .unwrap()
-        .contains("/reload-plugins"));
+    waits(&answer, "/reload-plugins");
+    let receipt = world
+        .clients
+        .receipt(Provider::Claude, QUIET, answer["id"].as_str().unwrap());
+    assert!(receipt.unwrap().is_none());
+}
+
+/// Nothing was sent: the message waits for the person, because of `why`.
+fn waits(answer: &Value, why: &str) {
+    assert_eq!(answer["delivered"], false, "{answer}");
+    assert_eq!(answer["waitsForUser"], true, "{answer}");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains(why), "{answer}");
+    assert!(reason.contains("do not send it again"), "{answer}");
 }
 
 /// A moment as the collector's live facts write it.
@@ -2122,7 +2139,7 @@ fn flown(world: &World) -> Vec<Value> {
 }
 
 #[test]
-fn every_pass_flies_the_plane_and_a_refusal_drops_it() {
+fn every_pass_flies_the_plane_and_one_not_taken_flies_to_the_bubble() {
     let mut world = World::new(Preferences {
         enabled: true,
         as_user: false,
@@ -2133,15 +2150,15 @@ fn every_pass_flies_the_plane_and_a_refusal_drops_it() {
     // Codex's turn began with that message: its reply would be pass 2, over the limit.
     let delivered = world.codex.0.lock().unwrap()[0].text.clone();
     world.transcripts.prompt(CODEX, "x1", &delivered);
-    world.send(("codex", CODEX), CLAUDE, "Two nits");
-    // Not checked in: refused before anything is queued.
-    world.send(("claude", CLAUDE), QUIET, "Hi");
+    let nits = world.send(("codex", CODEX), CLAUDE, "Two nits");
+    // Not checked in: kept before anything is queued.
+    let hi = world.send(("claude", CLAUDE), QUIET, "Hi");
     assert_eq!(
         flown(&world),
         [
             json!({"from":"claude","to":"codex","fromLeft":true,"arrives":false,"falls":false}),
-            json!({"from":"codex","to":"claude","fromLeft":false,"arrives":false,"falls":true}),
-            json!({"from":"claude","to":"claude","fromLeft":true,"arrives":false,"falls":true}),
+            json!({"from":"codex","to":"claude","fromLeft":false,"arrives":false,"falls":false,"held":nits["id"]}),
+            json!({"from":"claude","to":"claude","fromLeft":true,"arrives":false,"falls":false,"held":hi["id"]}),
         ]
     );
     let lanes = world
@@ -2793,10 +2810,7 @@ fn a_message_from_grok_bot_pi_or_opencode_names_that_client_in_the_sender_label(
         );
         assert_eq!(
             message.lines().next(),
-            Some(
-                format!("[Agent HUD · from {name} · Paired · m-1 · sender {client}:paired]")
-                    .as_str()
-            )
+            Some(format!("[Agent HUD · from {name} · m-1 · sender {client}:paired]").as_str())
         );
     }
 }
@@ -3215,16 +3229,22 @@ impl Preferences {
     fn settings(&self) -> Value {
         json!({
             "agentMessages": self.enabled,
+            "agentMessagesEarlier": if self.enabled { "on" } else { "off" },
             "agentMessagesAsUser": self.as_user,
             "agentMessagesReplies": match self.replies {
                 Replies::Never => "never",
                 Replies::WhenNeeded => "whenNeeded",
                 Replies::Always => "always",
             },
-            "agentMessagesSteerOnOwn": self.steer_on_own,
+            "agentMessagesSteer": match self.steering {
+                Steering::WhenAsked => "whenAsked",
+                Steering::OnOwn => "onOwn",
+                Steering::Always => "always",
+            },
             "agentMessagesLimit": self.limit,
             "claudeMessages": self.claude,
             "deepseekMessages": self.deepseek,
+            "agentStartFolders": self.start_folders,
         })
     }
 }
@@ -3268,28 +3288,34 @@ fn listed(world: &mut World, id: &str) -> Value {
         .clone()
 }
 
+/// Codex takes messages only through its queue: a steer is refused before
+/// anything is sent, even into a turn some Codex runs with the thread open,
+/// and the queue goes as before.
 #[test]
-fn a_steer_goes_into_the_codex_turn_in_progress_marked_as_such_and_counts_as_a_pass() {
+fn a_steer_to_codex_is_refused_and_the_queue_goes_as_before() {
     let mut world = World::on();
+    world.state(CODEX, "running");
+    let locks = world.fixture.home().join(".codex/thread-writer-locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let lock = std::fs::File::create(locks.join(format!("{CODEX}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let codex = listed(&mut world, CODEX);
+    assert_eq!(codex["steerable"], false, "{codex}");
+    assert!(codex["steerReason"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be steered"));
     let answer = world.call(
         Some(("claude", CLAUDE)),
         "send_message",
         json!({"to":CODEX,"text":"Stop: the API is v2 now, not v1.","delivery":"steer"}),
     );
-    assert_eq!(answer["state"], "steered", "{answer}");
-    assert_eq!(answer["pass"], 1);
-    let id = answer["id"].as_str().unwrap().to_owned();
-    let sent = world.codex.0.lock().unwrap()[0].clone();
-    assert_eq!(sent.operation, Operation::Steer);
-    assert_eq!(
-        sent.expected_turn_id, None,
-        "the turn in progress, as Codex finds it"
-    );
-    assert_eq!(
-        sent.text.lines().next().unwrap(),
-        format!("[Agent HUD · from Claude Code · Fix the login · {id} · sender {CLAUDE} · into your current turn]")
-    );
-    assert!(sent.text.contains("Stop: the API is v2 now, not v1."));
+    assert_eq!(answer["state"], "refused", "{answer}");
+    assert!(answer["reason"]
+        .as_str()
+        .unwrap()
+        .contains("delivery queue"));
+    assert!(world.codex.0.lock().unwrap().is_empty(), "nothing was sent");
     // queue, or no delivery at all, is the queue as before.
     for arguments in [
         json!({"to":CODEX,"text":"Then review it.","delivery":"queue"}),
@@ -3301,6 +3327,7 @@ fn a_steer_goes_into_the_codex_turn_in_progress_marked_as_such_and_counts_as_a_p
         assert_eq!(sent.operation, Operation::Enqueue);
         assert!(!sent.text.lines().next().unwrap().contains("current turn"));
     }
+    lock.unlock().unwrap();
 }
 
 /// A steer's answer is that of the turn it went into, which began before the
@@ -3314,29 +3341,28 @@ fn a_steers_answer_is_read_from_the_turn_it_went_into() {
             limit: Some(10),
             ..every_message_asks()
         });
-        let turn = "turn-in-progress";
+        let turn = "7";
+        steer::running_harness(&mut world, turn);
         world
             .transcripts
-            .prompt(CODEX, turn, "Build the client against API v1");
-        world.transcripts.reply(CODEX, turn, "Starting on v1");
-        world.live(
-            CODEX,
-            json!({"turnId":turn,"turnStartedAt":"2026-10-21T16:00:00Z","endedAt":null}),
-        );
+            .prompt(HARNESS, turn, "Build the client against API v1");
+        world.transcripts.reply(HARNESS, turn, "Starting on v1");
+        let plugin = steer::plugin_answers(&world, json!({"startedAt":2,"steeredInto":turn}));
         let sent = world.call(
             Some(("claude", CLAUDE)),
             "send_message",
-            json!({"to":CODEX,"text":"Stop: the API is v2 now, not v1.","delivery":"steer"}),
+            json!({"to":HARNESS,"text":"Stop: the API is v2 now, not v1.","delivery":"steer"}),
         );
+        let left = plugin.join().unwrap();
         assert_eq!(sent["state"], "steered", "{sent}");
-        let delivered = world.codex.0.lock().unwrap().last().unwrap().text.clone();
-        world.transcripts.steered(CODEX, turn, &delivered);
-        world.transcripts.reply(CODEX, turn, "Switched to v2");
+        let delivered = left["text"].as_str().unwrap().to_owned();
+        world.transcripts.steered(HARNESS, turn, &delivered);
+        world.transcripts.reply(HARNESS, turn, "Switched to v2");
         let running = world.read(&sent["id"]);
         assert_eq!(running["state"], "started", "as the user: {as_user}");
         world.live(
-            CODEX,
-            json!({"turnId":turn,"turnStartedAt":"2026-10-21T16:00:00Z","endedAt":"2026-10-21T16:40:00Z"}),
+            HARNESS,
+            json!({"turnId":turn,"turnStartedAt":"2026-10-22T01:00:00Z","endedAt":"2026-10-22T01:03:00Z"}),
         );
         let done = world.read(&sent["id"]);
         assert_eq!(done["state"], "done", "as the user: {as_user}: {done}");
@@ -3346,25 +3372,6 @@ fn a_steers_answer_is_read_from_the_turn_it_went_into() {
 #[test]
 fn stored_a_steers_answer_is_read_from_the_turn_it_went_into() {
     stored(a_steers_answer_is_read_from_the_turn_it_went_into);
-}
-
-#[test]
-fn a_steer_with_no_turn_in_progress_is_refused_and_never_queued_instead() {
-    let mut world = World::on();
-    world.codex.1.store(true, AtomicOrdering::SeqCst);
-    let answer = world.call(
-        Some(("claude", CLAUDE)),
-        "send_message",
-        json!({"to":CODEX,"text":"Stop: the API is v2 now.","delivery":"steer"}),
-    );
-    assert_eq!(answer["state"], "refused", "{answer}");
-    assert!(answer["reason"]
-        .as_str()
-        .unwrap()
-        .contains("no turn in progress, so nothing was sent"));
-    let sent = world.codex.0.lock().unwrap().clone();
-    assert_eq!(sent.len(), 1, "one attempt, not a queued second");
-    assert_eq!(sent[0].operation, Operation::Steer);
 }
 
 #[test]
@@ -3381,61 +3388,6 @@ fn a_steer_to_a_client_that_takes_none_is_refused_before_anything_is_sent() {
         .unwrap()
         .contains("Claude Code sessions cannot be steered"));
     assert!(!world.channel.join(format!("prompts/{CLAUDE}")).exists());
-}
-
-#[test]
-fn list_sessions_says_a_running_codex_with_its_thread_open_can_be_steered() {
-    let mut world = World::on();
-    let codex = listed(&mut world, CODEX);
-    assert_eq!(codex["steerable"], false, "idle");
-    let claude = listed(&mut world, QUIET);
-    assert_eq!(claude["steerable"], false);
-    assert!(claude["steerReason"]
-        .as_str()
-        .unwrap()
-        .contains("cannot be steered"));
-    world.state(CODEX, "running");
-    assert_eq!(
-        listed(&mut world, CODEX)["steerable"],
-        false,
-        "no app has the thread open"
-    );
-    let locks = world.fixture.home().join(".codex/thread-writer-locks");
-    std::fs::create_dir_all(&locks).unwrap();
-    let lock = std::fs::File::create(locks.join(format!("{CODEX}.lock"))).unwrap();
-    lock.lock().unwrap();
-    let codex = listed(&mut world, CODEX);
-    assert_eq!(codex["steerable"], true, "{codex}");
-    assert!(codex["steerReason"]
-        .as_str()
-        .unwrap()
-        .contains("a steer goes into it"));
-}
-
-#[test]
-fn a_codex_whose_app_answers_no_steer_is_not_offered_one_and_the_refusal_says_queue() {
-    let mut world = World::on();
-    world.state(CODEX, "running");
-    let locks = world.fixture.home().join(".codex/thread-writer-locks");
-    std::fs::create_dir_all(&locks).unwrap();
-    let lock = std::fs::File::create(locks.join(format!("{CODEX}.lock"))).unwrap();
-    lock.lock().unwrap();
-    world.codex.2.store(true, AtomicOrdering::SeqCst);
-    let codex = listed(&mut world, CODEX);
-    assert_eq!(codex["steerable"], false, "{codex}");
-    assert!(codex["steerReason"]
-        .as_str()
-        .unwrap()
-        .contains("does not take a steer"));
-    let answer = world.call(
-        Some(("claude", CLAUDE)),
-        "send_message",
-        json!({"to":CODEX,"text":"Stop: the API is v2 now.","delivery":"steer"}),
-    );
-    assert_eq!(answer["state"], "refused", "{answer}");
-    let reason = answer["reason"].as_str().unwrap();
-    assert!(reason.contains("delivery queue"), "{reason}");
-    assert!(!reason.contains("socket"), "{reason}");
 }
 
 #[test]
@@ -3567,12 +3519,30 @@ fn reply_to_unindexed_codex_sender_requires_live_non_archived_root_thread() {
     assert_eq!(reply_sub["delivered"], false, "{reply_sub}");
 }
 
+/// Kimi Code's KAP server, where a test put a stand-in's Kimi folder in the
+/// fixture (`kimi::kap`); none, and Kimi goes as it did before.
+fn kimi_kap(
+    fixture: &StartFixture,
+    access: Access,
+) -> Option<agent_hud_platform::delivery::kap::KapDriver> {
+    let kimi = fixture.root.join("kimi-code");
+    kimi.join("server")
+        .exists()
+        .then(|| agent_hud_platform::delivery::kap::KapDriver::at(&kimi, access))
+}
+
 mod calls;
 mod closed;
 mod commit;
+mod exchanges;
 mod flying;
+mod held;
+mod kept_folders;
 mod kimi;
+mod known;
 mod models;
+mod pick_up;
+mod replaces;
 mod steer;
 
 /// The follow-up the journal kept for message `id`, and the words it carried
@@ -3668,6 +3638,7 @@ fn a_turn_that_ended_long_ago_is_not_followed_up_late() {
     let id = second["id"].as_str().unwrap().to_owned();
     let later = sent + 3 * 86_400_000;
     let delivered = world.claude_words(QUIET, &id);
+    world.plugin_began(QUIET, &id);
     world.transcripts.prompt(QUIET, "q2", &delivered);
     world.transcripts.reply(QUIET, "q2", "Done.");
     world.live(
@@ -3786,8 +3757,68 @@ fn a_message_answered_with_a_reply_or_that_asked_for_none_is_not_followed_up() {
     assert!(follow_up_of(&mut world, &id).is_empty());
 }
 
+/// A reply sent with `require_reply` asks like any message, so its turn
+/// ending without an answer is followed up (#226); a reply that asked
+/// nothing still is not, so two agents do not answer each other without end.
 #[test]
-fn a_codex_turn_still_running_ten_minutes_on_gets_one_check_steered_in_then_a_follow_up() {
+fn a_reply_that_asked_for_an_answer_is_followed_up_and_one_that_did_not_is_not() {
+    for require_reply in [true, false] {
+        let mut world = World::on();
+        world.check_in(QUIET);
+        let sent = 1_792_600_000_000i64;
+        let first = world.send(("claude", CLAUDE), QUIET, "Review the retry loop");
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        let delivered = world.claude_words(QUIET, &first_id);
+        world.transcripts.prompt(QUIET, "q1", &delivered);
+        let mut arguments =
+            json!({"text":"Two notes; does the second one hold?","reply_to":first_id});
+        if require_reply {
+            arguments["require_reply"] = json!(true);
+        }
+        let reply = world.call(Some(("claude", QUIET)), "send_message", arguments);
+        assert_eq!(reply["state"], "queued", "{reply}");
+        let id = reply["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            world.messaging.journal.find(&id).unwrap().asked,
+            require_reply
+        );
+        // The reply's own turn in the first sender's session ends with no
+        // answer sent back.
+        let words = world.claude_words(CLAUDE, &id);
+        world.transcripts.prompt(CLAUDE, "c1", &words);
+        world.transcripts.reply(CLAUDE, "c1", "It holds.");
+        world.state(CLAUDE, "idle");
+        world.live(
+            CLAUDE,
+            json!({"turnId":"c1","turnStartedAt":at(sent + 1_000),"endedAt":at(sent + 4_000)}),
+        );
+        world.maintain(sent + 5_000);
+        world.maintain(sent + 65_000);
+        let follow_ups = follow_up_of(&mut world, &id);
+        if require_reply {
+            assert_eq!(follow_ups.len(), 1, "{follow_ups:?}");
+            assert_eq!(follow_ups[0].to.session_id, CLAUDE);
+            assert_eq!(
+                follow_ups[0].count,
+                u32::try_from(reply["pass"].as_u64().unwrap()).unwrap(),
+                "no pass of its own"
+            );
+        } else {
+            assert!(follow_ups.is_empty(), "{follow_ups:?}");
+        }
+        world.maintain(sent + 120_000);
+        assert_eq!(
+            follow_up_of(&mut world, &id).len(),
+            usize::from(require_reply)
+        );
+        assert!(!world.messaging.waiting());
+    }
+}
+
+/// Codex takes no steer: a turn still running ten minutes on gets no
+/// check steered in, only the follow-up queued once the turn ends.
+#[test]
+fn a_codex_turn_takes_no_steered_check_only_the_follow_up() {
     let mut world = World::on();
     let sent = 1_792_600_000_000i64;
     let first = world.send(("claude", CLAUDE), CODEX, "Port the parser");
@@ -3803,29 +3834,9 @@ fn a_codex_turn_still_running_ten_minutes_on_gets_one_check_steered_in_then_a_fo
     std::fs::create_dir_all(&locks).unwrap();
     let lock = std::fs::File::create(locks.join(format!("{CODEX}.lock"))).unwrap();
     lock.lock().unwrap();
-    world.maintain(sent + RUNNING_CHECK_MS - 1_000);
-    assert!(
-        follow_up_of(&mut world, &id).is_empty(),
-        "not before ten minutes"
-    );
-    // An app that no longer answers on its socket takes no steer (#178):
-    // no check is steered at it while that lasts.
-    world.codex.2.store(true, AtomicOrdering::SeqCst);
-    world.maintain(sent + RUNNING_CHECK_MS);
-    assert!(follow_up_of(&mut world, &id).is_empty(), "no steer taken");
-    world.codex.2.store(false, AtomicOrdering::SeqCst);
-    world.maintain(sent + RUNNING_CHECK_MS + 5_000);
-    let checks = follow_up_of(&mut world, &id);
-    assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0].state, "steered");
-    let steer = world.codex.0.lock().unwrap().last().unwrap().clone();
-    assert_eq!(steer.operation, Operation::Steer);
-    assert_eq!(
-        steer.text,
-        format!("[Agent HUD · follow-up · {} · re {id} · into your current turn]\n\nThe sender of {id} is waiting for your reply. Go on with the work; when you finish, reply with agent-hud's MCP tool mcp__agent_hud__send_message, reply_to: {id}, even if only to say done. Send no reply to this check itself.", checks[0].id)
-    );
     world.maintain(sent + 2 * RUNNING_CHECK_MS);
-    assert_eq!(follow_up_of(&mut world, &id).len(), 1, "one check");
+    assert!(follow_up_of(&mut world, &id).is_empty(), "no check");
+    lock.unlock().unwrap();
     // The turn ends with no reply: the follow-up is queued a minute on.
     let ended = sent + 2 * RUNNING_CHECK_MS;
     world.transcripts.prompt(CODEX, "c1", &delivered);
@@ -3837,8 +3848,8 @@ fn a_codex_turn_still_running_ten_minutes_on_gets_one_check_steered_in_then_a_fo
     );
     world.maintain(ended + 1_000);
     world.maintain(ended + 61_000);
-    let both = follow_up_of(&mut world, &id);
-    assert_eq!(both.len(), 2, "{both:?}");
+    let follow_ups = follow_up_of(&mut world, &id);
+    assert_eq!(follow_ups.len(), 1, "{follow_ups:?}");
     let queued = world.codex.0.lock().unwrap().last().unwrap().clone();
     assert_eq!(queued.operation, Operation::Enqueue);
     assert!(
@@ -3910,4 +3921,50 @@ fn words_sent_as_the_user_ask_nothing_unless_the_sender_asked() {
         .unwrap();
     assert_eq!(kept.form, PromptForm::Labelled);
     assert!(kept.asked);
+}
+
+/// The client asking may spell an offered folder its own way: in full
+/// instead of under `~`, with a trailing separator, or as the real path
+/// behind a directory junction. The session still starts, in that folder.
+#[test]
+fn start_session_takes_the_callers_spelling_of_an_offered_folder() {
+    let mut world = World::on();
+    let spelling = format!("{}/project/", world.fixture.home().to_string_lossy());
+    let started = world.call(
+        Some(("claude", CLAUDE)),
+        "start_session",
+        json!({"client":"claude","folder":spelling,"text":"Run the whole suite"}),
+    );
+    assert_eq!(started["state"], "started", "{started}");
+    assert_eq!(started["sessionId"], STARTED);
+    assert!(!world.fixture.fake.calls.lock().unwrap().is_empty());
+}
+
+/// list_sessions names each start target's permission levels by the
+/// client's own names and the one a session starts in; start_session takes
+/// one, and the client is started in it.
+#[test]
+fn start_session_takes_a_permission_level_list_sessions_names() {
+    let mut world = World::on();
+    world
+        .transcripts
+        .prompt(CLAUDE, "c1", "Hand a plan to a new session");
+    let list = world.call(Some(("claude", CLAUDE)), "list_sessions", json!({}));
+    let claude = &list["startFolders"]["claude"];
+    assert_eq!(claude["defaultPermission"], "default", "{list}");
+    let ids: Vec<&str> = claude["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|level| level["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"plan"), "{ids:?}");
+    let started = world.call(
+        Some(("claude", CLAUDE)),
+        "start_session",
+        json!({"client":"claude","text":"Plan the release","permission":"plan"}),
+    );
+    assert_eq!(started["state"], "started", "{started}");
+    let call = world.fixture.fake.calls.lock().unwrap()[0].clone();
+    assert_eq!(call[..3], ["--permission-mode", "plan", "--bg"]);
 }

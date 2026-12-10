@@ -161,3 +161,22 @@ fn hook_command(executable: &Path, flag: &str, source: &str) -> String {
         source
     )
 }
+
+/// Writes a stand-in for a command line that tests name but never run,
+/// runnable by this user (0700).
+#[cfg(any(test, feature = "fixtures"))]
+pub(crate) fn stand_in_executable(path: &Path) -> io::Result<()> {
+    fs::write(path, b"stand-in, never run")?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+/// Writes a stand-in for an editor's launcher under a command line's name
+/// in `dir`, as the Antigravity IDE installs one: a script that starts
+/// Electron. Never run.
+#[cfg(test)]
+pub(crate) fn stand_in_launcher(dir: &Path, name: &str) -> io::Result<std::path::PathBuf> {
+    let path = dir.join(name);
+    fs::write(&path, "#!/usr/bin/env bash\nexec electron \"$@\"\n")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    Ok(path)
+}

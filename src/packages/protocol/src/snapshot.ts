@@ -1,3 +1,4 @@
+import type { ApiProfile } from "./api-profiles.ts";
 // What Core broadcasts, and the methods it answers.
 import type {
   Account,
@@ -97,6 +98,9 @@ export interface Snapshot {
   islandEvents?: { revision: number; items: IslandEvent[] };
   schemaVersion: 1;
   generatedAt: string;
+  /** The providers the person asked to read again (Refresh) that are not
+   * read yet; the panel's refresh turns until none is left. */
+  accountsAsking?: string[];
   /** Changes when the persisted usage facts or canonical selection change. */
   statisticsRevision?: number;
   /** Changes when session facts, canonical selection or rolling scope membership change. */
@@ -144,6 +148,9 @@ export interface Snapshot {
   billing: BillingAccount[];
   /** From Core: the relays the clients are configured with, for consent in Settings. */
   relays?: RelaySource[];
+  /** Every balance read with a key and every relay, as the profiles the
+   * person names and merges. */
+  apis?: ApiProfile[];
 }
 export type NativeMethod =
   | "snapshot"
@@ -155,6 +162,16 @@ export type NativeMethod =
   | "refresh"
   | "set_setting"
   | "antigravity_cli_status"
+  | "agent_route_notice"
+  | "agent_route_program"
+  | "set_agent_route"
+  | "set_program_path"
+  | "client_installs"
+  | "agent_rows"
+  | "brand_rows"
+  | "set_agent_switch"
+  | "set_agent_engine"
+  | "set_api_profile"
   | "set_provider"
   | "answer_request"
   | "session_detail"

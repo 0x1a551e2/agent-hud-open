@@ -113,6 +113,8 @@ impl Log {
                 let reason = &d["reason"];
                 let outcome = match text(&reason["kind"]) {
                     Some("completed") => Some("completed"),
+                    // The person's or Agent HUD's stop (`reason.kind` user).
+                    Some("aborted") => Some("interrupted"),
                     Some("error") => Some(if reason["error"]["code"] == "RATE_LIMIT" {
                         "limited"
                     } else {
@@ -124,7 +126,17 @@ impl Log {
             }
         }
         if kind == "session/title" {
-            self.naming.name(0, text(&d["title"]));
+            let title = text(&d["title"]);
+            // DeepSeek Harness keeps a fallback title from the leading five
+            // whitespace-separated words of the first prompt (at most 40 UTF-8 bytes).
+            // For Agent HUD-started sessions that is the label
+            // `[Agent HUD · from ...` / `[Agent HUD · 来自 ...`; the client's model
+            // title arrives later as its own event. Ignore the label fallback so
+            // `from_prompt` can name the session from the task line below it, while a
+            // rename that does not start with the label still takes rank 0.
+            if title.is_none_or(|t| !t.trim_start().starts_with("[Agent HUD · ")) {
+                self.naming.name(0, title);
+            }
             return;
         }
         if kind == "user/message" && d["source"]["kind"] == "user" {
@@ -421,6 +433,75 @@ mod tests {
         assert_eq!(
             turn.message.as_deref(),
             Some("收到了你的消息；我是 DeepSeek Harness 中的 deepseek-flash 模型。")
+        );
+    }
+
+    /// A turn the person stopped ends `aborted` in Harness's log: it reads
+    /// as interrupted, not as one that finished or one still running.
+    #[test]
+    fn a_stopped_turn_reads_as_interrupted() {
+        let mut log = Log::new(std::path::PathBuf::from("session.jsonl"), "deepseek");
+        log.deepseek(
+            &json!({"type":"session","version":4,"id":"s1","createdAt":1793127111000_i64}),
+        );
+        log.deepseek(
+            &json!({"type":"turn/start","seq":1,"time":1793127112000_i64,"data":{"turn":7}}),
+        );
+        log.deepseek(&json!({"type":"turn/end","seq":2,"time":1793127113000_i64,
+            "data":{"turn":7,"reason":{"kind":"aborted","reason":{"kind":"user"}}}}));
+        let turn = log.live.turns.back().expect("turn recorded");
+        assert_eq!(turn.outcome.as_deref(), Some("interrupted"));
+        assert!(!turn.running);
+    }
+
+    #[test]
+    fn agent_hud_label_session_title_is_ignored_in_favor_of_prompt_title() {
+        let mut log = Log::new(std::path::PathBuf::from("session.jsonl"), "deepseek");
+        log.deepseek(
+            &json!({"type":"session","version":4,"id":"s1","createdAt":1793127112000_i64}),
+        );
+        log.deepseek(&json!({
+            "type":"session/title",
+            "seq":1,
+            "time":1793127112300_i64,
+            "data":{"title":"[Agent HUD · 来自 Antigravity"}
+        }));
+        log.deepseek(&json!({
+            "type":"user/message",
+            "seq":2,
+            "time":1793127112400_i64,
+            "data":{
+                "content":[{"type":"text","text":"[Agent HUD · 来自 Antigravity · Sender · m-1 · 发送方 antigravity:x]\n\nFix the login bug\n\nDetails"}],
+                "source":{"kind":"user"},
+                "role":"user"
+            }
+        }));
+        assert_eq!(
+            crate::naming::session_title::display(
+                "deepseek",
+                "deepseek:s1",
+                &log.naming,
+                None,
+                None
+            ),
+            "Fix the login bug"
+        );
+        // A later manual rename overrides the prompt-derived title.
+        log.deepseek(&json!({
+            "type":"session/title",
+            "seq":3,
+            "time":1793127112500_i64,
+            "data":{"title":"Renamed session"}
+        }));
+        assert_eq!(
+            crate::naming::session_title::display(
+                "deepseek",
+                "deepseek:s1",
+                &log.naming,
+                None,
+                None
+            ),
+            "Renamed session"
         );
     }
 }

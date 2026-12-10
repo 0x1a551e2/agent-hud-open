@@ -1,6 +1,8 @@
 //! The uses of an agent Agent HUD has closed, and for whom. The code behind a
-//! closed use and its tests stay, but nothing runs it: no setting, phone or
-//! agent opens one, only a new version of Agent HUD. Whether a use works at
+//! closed use and its tests stay, but nothing runs it. Some rules are opened
+//! by a route the person turned on by hand, having agreed to its notice
+//! (`Closed::opened_by`, `route`); no phone, agent or other setting opens
+//! one, and the rest only a new version of Agent HUD. Whether a use works at
 //! all is a separate question: the operating systems a channel runs on
 //! (`PerOs`) and what each client can do with a message
 //! (`Provider::abilities`).
@@ -9,6 +11,9 @@
 //! any one client's. Editions with ids of their own (`trae`, `trae-cn`) are
 //! separate agents.
 use serde::{Deserialize, Serialize};
+
+pub mod route;
+pub use route::Route;
 
 /// Who asks for a use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +35,8 @@ const ANYONE: &[By] = &[By::Here, By::Remote, By::Agent];
 /// One thing Agent HUD does with an agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Use {
-    /// Words into its sessions, and stopping a turn.
+    /// Words into its sessions, and stopping a turn where the route that
+    /// carries them can (`Operation::Interrupt`).
     Messages,
     /// Words that start a turn in an idle session, where the client has
     /// another route for them when a turn ends: that one stays open. A client
@@ -42,6 +48,8 @@ pub enum Use {
     Models,
     /// Answering its permission requests, in the HUD or on a phone.
     Requests,
+    /// Running its command line, for a start or its models.
+    CommandLine,
     /// Reading its quota by running its command line.
     QuotaCommand,
     /// Its own local service, finding it on this computer included.
@@ -61,6 +69,9 @@ pub enum Basis {
     /// Its terms limit automated use and its documents do not say whether
     /// this is allowed: Agent HUD's own choice, not the vendor's rule.
     Unclear,
+    /// A fault in the vendor's own program makes this unsafe for the person's
+    /// work, though its terms allow it: closed until the vendor fixes it.
+    Fault,
 }
 
 /// The uses closed for one agent, for whom, and what that rests on.
@@ -70,7 +81,10 @@ pub struct Closed {
     pub uses: &'static [Use],
     pub by: &'static [By],
     pub basis: Basis,
-    /// The vendor's own words.
+    /// The routes that open it, each once the person turned it on
+    /// (`route`); none where only a new version does.
+    pub opened_by: &'static [&'static Route],
+    /// The vendor's own words, or the report of the fault.
     pub policy: &'static str,
     /// What Agent HUD says about the change, where it has a public page.
     pub about: Option<&'static str>,
@@ -78,50 +92,183 @@ pub struct Closed {
     pub checked: &'static str,
 }
 
-static CLOSED: [Closed; 2] = [
+/// Why a use is closed now, which decides how Agent HUD words it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Closed by Agent HUD, whatever the person does here.
+    Rule(Basis),
+    /// Off until the person turns on one of the routes that open it.
+    Off,
+    /// The route the person turned on is none of those that open it.
+    NotOn(&'static Route),
+}
+
+static CLOSED: [Closed; 6] = [
+    // Google's terms, as revised on 2026-12-01, forbid using its credentials
+    // outside its own programs, even for the account's name alone, and its
+    // app's debugging port is no supported interface. No route opens these.
     Closed {
         agent: crate::antigravity::AGENT.id,
-        uses: &[
-            Use::Messages,
-            Use::Starts,
-            Use::Models,
-            Use::Requests,
-            Use::QuotaCommand,
-            Use::LocalService,
-            Use::SavedSignIn,
-            Use::DebugPort,
-        ],
+        uses: &[Use::SavedSignIn, Use::DebugPort],
         by: ANYONE,
         basis: Basis::Terms,
+        opened_by: &[],
         policy: "https://antigravity.google/terms",
         about: Some("https://github.com/jazzenchen/agent-hud-open/issues/214"),
-        checked: "2026-11-30",
+        checked: "2026-12-01",
     },
-    // Its stop hook still hands messages over when a turn ends.
+    // Google's support says never to call its language server.
+    Closed {
+        agent: crate::antigravity::AGENT.id,
+        uses: &[Use::LocalService],
+        by: ANYONE,
+        basis: Basis::Terms,
+        opened_by: &[&crate::antigravity::routes::LANGUAGE_SERVER],
+        policy: "https://github.com/google-antigravity/antigravity-cli/issues/2053#issuecomment-7276575602",
+        about: Some("https://github.com/jazzenchen/agent-hud-open/issues/214"),
+        checked: "2026-12-01",
+    },
+    // Messages and permission requests, on each route by its own means: the
+    // language server's for every session it has, and `agy acp` for those
+    // Agent HUD started with it, which it keeps in a data folder of its own
+    // (`antigravity::acp`). Stopping a turn is the language server's alone.
+    Closed {
+        agent: crate::antigravity::AGENT.id,
+        uses: &[Use::Messages, Use::Requests],
+        by: ANYONE,
+        basis: Basis::Terms,
+        opened_by: &[
+            &crate::antigravity::routes::AGY,
+            &crate::antigravity::routes::LANGUAGE_SERVER,
+        ],
+        policy: "https://github.com/google-antigravity/antigravity-cli/issues/2053#issuecomment-7276575602",
+        about: Some("https://github.com/jazzenchen/agent-hud-open/issues/214"),
+        checked: "2026-12-05",
+    },
+    // The terms allow running `agy`, but one that starts resumes
+    // conversations another live one is running in the same data folder:
+    // every `agy` from 1.5.17 to 1.5.22, `/usage` and `models` included,
+    // and from 1.5.24 on its servers alone, `agy acp` among them. No hook
+    // can stop the live one from calling its model again
+    // (`src/tooling/antigravity-takeover` reproduces it without an
+    // account). So `agy` runs on its own route alone, whose notice says so:
+    // the language server's route never starts one.
+    Closed {
+        agent: crate::antigravity::AGENT.id,
+        uses: &[Use::CommandLine, Use::QuotaCommand],
+        by: ANYONE,
+        basis: Basis::Fault,
+        opened_by: &[&crate::antigravity::routes::AGY],
+        policy: "https://github.com/google-antigravity/antigravity-cli/issues/1884",
+        about: Some("https://github.com/jazzenchen/agent-hud-open/issues/214"),
+        checked: "2026-12-05",
+    },
+    // Built on both routes, each by its own means above.
+    Closed {
+        agent: crate::antigravity::AGENT.id,
+        uses: &[Use::Starts, Use::Models],
+        by: ANYONE,
+        basis: Basis::Fault,
+        opened_by: &[
+            &crate::antigravity::routes::AGY,
+            &crate::antigravity::routes::LANGUAGE_SERVER,
+        ],
+        policy: "https://github.com/google-antigravity/antigravity-cli/issues/1884",
+        about: Some("https://github.com/jazzenchen/agent-hud-open/issues/214"),
+        checked: "2026-12-01",
+    },
+    // Kimi documents its KAP server for other agents, and its community
+    // guidelines keep subscriptions for personal interactive use without
+    // saying whether that covers turns another agent starts. So waking and
+    // starting are the person's choice, through that server alone (its route
+    // and notice): Kimi's ACP server opens nothing. Its stop hook still hands
+    // messages over when a turn ends.
     Closed {
         agent: crate::kimi::AGENT.id,
         uses: &[Use::Wake, Use::Starts],
         by: &[By::Agent],
         basis: Basis::Unclear,
-        policy: "https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html",
+        opened_by: &[&crate::kimi::kap::KAP],
+        policy: crate::kimi::kap::GUIDELINES,
         about: None,
-        checked: "2026-11-30",
+        checked: "2026-12-03",
     },
 ];
 
 /// Which uses are closed.
 #[derive(Clone, Copy, Debug)]
-pub struct Access(&'static [Closed]);
+pub struct Access {
+    rules: &'static [Closed],
+    on: On,
+}
+
+/// The routes turned on.
+#[derive(Clone, Copy, Debug)]
+enum On {
+    /// As the settings say at each check.
+    Saved,
+    /// These, for tests.
+    These([Option<&'static Route>; 2]),
+}
 
 impl Access {
-    /// What Agent HUD runs with.
-    pub const BUILT_IN: Self = Self(&CLOSED);
+    /// What Agent HUD runs with: its rules, and the routes the person has
+    /// turned on at the time of each check.
+    pub const BUILT_IN: Self = Self {
+        rules: &CLOSED,
+        on: On::Saved,
+    };
     /// Nothing closed, for the tests of the code behind a closed use.
-    pub const OPEN: Self = Self(&[]);
+    pub const OPEN: Self = Self::of(&[]);
 
-    /// These closed, for tests.
-    pub const fn of(closed: &'static [Closed]) -> Self {
-        Self(closed)
+    /// These closed and no route on, for tests.
+    pub const fn of(rules: &'static [Closed]) -> Self {
+        Self {
+            rules,
+            on: On::These([None, None]),
+        }
+    }
+
+    /// Agent HUD's own rules with this route on, or none, whatever the
+    /// settings say, for tests.
+    pub const fn with_route(route: Option<&'static Route>) -> Self {
+        Self {
+            rules: &CLOSED,
+            on: On::These([route, None]),
+        }
+    }
+
+    /// Agent HUD's own rules with both of these routes on, for tests.
+    pub const fn with_routes(first: &'static Route, second: &'static Route) -> Self {
+        Self {
+            rules: &CLOSED,
+            on: On::These([Some(first), Some(second)]),
+        }
+    }
+
+    /// The routes turned on for `agent`, in the order Settings offers them.
+    pub fn routes(self, agent: &str) -> Vec<&'static Route> {
+        match self.on {
+            On::Saved => route::on(agent),
+            On::These(routes) => {
+                let of = routes.into_iter().flatten();
+                of.filter(|route| route.agent == agent).collect()
+            }
+        }
+    }
+
+    /// The first route turned on for `agent`: the one a sentence names.
+    pub fn route(self, agent: &str) -> Option<&'static Route> {
+        self.routes(agent).into_iter().next()
+    }
+
+    /// Why `rule` closes what it does now.
+    pub fn why(self, rule: &Closed) -> Why {
+        if rule.opened_by.is_empty() {
+            return Why::Rule(rule.basis);
+        }
+        // None of the routes that are on opens it: the first is named.
+        self.route(rule.agent).map_or(Why::Off, Why::NotOn)
     }
 
     /// The rule that closes `what` with `agent` when `by` asks; none while it
@@ -140,12 +287,20 @@ impl Access {
     }
 
     fn rules(self, agent: &str, what: Use) -> impl Iterator<Item = &'static Closed> + '_ {
-        let Self(rules) = self;
-        rules.iter().filter(move |rule| {
+        self.rules.iter().filter(move |rule| {
             rule.agent == agent
                 && (rule.uses.contains(&what)
                     || (what == Use::Wake && rule.uses.contains(&Use::Messages)))
+                && !self.opened(rule)
         })
+    }
+
+    fn opened(self, rule: &Closed) -> bool {
+        !rule.opened_by.is_empty()
+            && self
+                .routes(rule.agent)
+                .iter()
+                .any(|on| rule.opened_by.contains(on))
     }
 }
 
@@ -153,17 +308,83 @@ impl Access {
 mod tests {
     use super::*;
 
-    const USES: [Use; 9] = [
+    const USES: [Use; 10] = [
         Use::Messages,
         Use::Wake,
         Use::Starts,
         Use::Models,
         Use::Requests,
+        Use::CommandLine,
         Use::QuotaCommand,
         Use::LocalService,
         Use::SavedSignIn,
         Use::DebugPort,
     ];
+
+    /// Each route opens its own uses and no other, for everyone; neither
+    /// opens another agent's rule.
+    #[test]
+    fn a_route_opens_its_own_uses_alone() {
+        use crate::antigravity::routes::{AGY, LANGUAGE_SERVER};
+        let open = |access: Access| {
+            let mut open = Vec::new();
+            for what in USES {
+                let all = ANYONE
+                    .iter()
+                    .all(|by| access.closed("antigravity", what, *by).is_none());
+                let closed = access.closed_for_all("antigravity", what);
+                assert_eq!(closed.is_none(), all, "{what:?}");
+                open.extend(all.then_some(what));
+                if let Some(rule) = closed {
+                    let why = match (rule.opened_by.is_empty(), access.route("antigravity")) {
+                        (true, _) => Why::Rule(Basis::Terms),
+                        (false, None) => Why::Off,
+                        (false, Some(route)) => Why::NotOn(route),
+                    };
+                    assert_eq!(access.why(rule), why, "{what:?}");
+                }
+            }
+            open
+        };
+        assert_eq!(open(Access::with_route(None)), []);
+        assert_eq!(
+            open(Access::with_route(Some(&AGY))),
+            [
+                Use::Messages,
+                Use::Wake,
+                Use::Starts,
+                Use::Models,
+                Use::Requests,
+                Use::CommandLine,
+                Use::QuotaCommand
+            ]
+        );
+        assert_eq!(
+            open(Access::with_route(Some(&LANGUAGE_SERVER))),
+            [
+                Use::Messages,
+                Use::Wake,
+                Use::Starts,
+                Use::Models,
+                Use::Requests,
+                Use::LocalService
+            ]
+        );
+        let kimi = Access::with_route(Some(&AGY));
+        assert!(kimi.closed("kimi", Use::Starts, By::Agent).is_some());
+        assert_eq!(kimi.route("kimi"), None);
+        // Kimi Code's KAP server opens its wakes and starts, and nothing of
+        // Antigravity's.
+        let kap = Access::with_route(Some(&crate::kimi::kap::KAP));
+        for what in USES {
+            assert!(kap.closed("kimi", what, By::Agent).is_none(), "{what:?}");
+        }
+        assert_eq!(open(kap), []);
+        let rule = Access::BUILT_IN
+            .closed("kimi", Use::Wake, By::Agent)
+            .unwrap();
+        assert_eq!(Access::with_route(None).why(rule), Why::Off);
+    }
 
     #[test]
     fn antigravity_is_closed_for_everyone_and_kimi_wakes_and_starts_for_agents() {
@@ -210,6 +431,7 @@ mod tests {
                 uses,
                 by: ANYONE,
                 basis: Basis::Terms,
+                opened_by: &[],
                 policy: "",
                 about: None,
                 checked: "",
@@ -228,6 +450,7 @@ mod tests {
                 uses: &[Use::Starts],
                 by,
                 basis: Basis::Terms,
+                opened_by: &[],
                 policy: "",
                 about: None,
                 checked: "",
@@ -259,6 +482,11 @@ mod tests {
                 "{}",
                 rule.agent
             );
+            // A route opens its own agent's rules alone.
+            for route in rule.opened_by {
+                assert_eq!(route.agent, rule.agent, "{}", route.id);
+                assert!(route::ROUTES.contains(route), "{}", route.id);
+            }
             // The words for a use that is only unclear speak of these two.
             if rule.basis == Basis::Unclear {
                 assert!(

@@ -4,6 +4,8 @@
 use super::*;
 use crate::l10n::tr;
 
+mod api_shown;
+pub(crate) mod apis;
 mod balances;
 mod meters;
 mod providers;
@@ -224,7 +226,7 @@ impl crate::AgentHudCore {
         let now = wall_clock_ms();
         let sessions = self.session_rows(presented_at, now, at);
         let approvals = self.answered_here(self.requests.views(now), &sessions);
-        let providers = self.provider_rows(at);
+        let mut providers = self.provider_rows(at);
         let clients = self.client_rows(&providers, at);
         let pending_meter = self.pending_meter_bounds();
         // Pausing a failed read stops the indexing timer, but does not make
@@ -251,9 +253,43 @@ impl crate::AgentHudCore {
         });
         let quotas = self.quota_rows(at, now, &pending_meter);
         let relay_users = self.relay_users(at);
-        let billing = self.billing_rows(at, &pending_meter, &relay_users);
-        let accounts = self.account_rows();
+        let mut billing = self.billing_rows(at, &pending_meter, &relay_users);
+        let mut accounts = self.account_rows();
         let relays = self.relay_rows(&relay_users);
+        // What each key read, before any merge: an agent's own page still
+        // says what the API its configuration points at has left.
+        let read_by_key = billing.clone();
+        // Every balance read with a key, and every relay, as the profiles
+        // the person names and merges; a merged one gives way here.
+        let profiles = apis::apply(
+            &mut accounts,
+            &mut billing,
+            &relays,
+            &self.settings[apis::SETTING],
+            &|id| {
+                let agent = agent_hud_agents::split::agent_of(id).unwrap_or(id);
+                agent_hud_agents::by_id(agent)
+                    .map_or(id, |agent| agent.name)
+                    .to_owned()
+            },
+        );
+        // A relay or another vendor's API an agent spends is one of the
+        // ways its quota is read (agents `relays::source`).
+        for provider in &mut providers {
+            let apis = agent_hud_agents::relays::source::of_agent(
+                provider["id"].as_str().unwrap_or_default(),
+                &relays,
+                &self.accounts.services,
+                &read_by_key,
+            );
+            if !apis.is_empty() {
+                let mut shown = apis;
+                let agent = provider["id"].as_str().unwrap_or_default().to_owned();
+                let saved = &self.settings[apis::SETTING];
+                api_shown::complete(&mut shown, &agent, &profiles, &accounts, &billing, saved);
+                provider["thirdPartyApis"] = json!(shown);
+            }
+        }
         let island_events = self
             .island_events
             .update(&sessions, &quotas, &accounts, &providers, now);
@@ -262,9 +298,12 @@ impl crate::AgentHudCore {
             .usage_projection
             .as_ref()
             .expect("usage projection prepared");
-        Ok(
-            json!({"islandEvents":island_events,"schemaVersion":1,"statisticsRevision":self.statistics.revision,"sessionsRevision":self.sessions_revision,"sessionScope":"recent","indexing":indexing,"generatedAt":Utc::now().to_rfc3339(),"mode":if self.demo{"demo"}else{"live"},"connection":{"status":"connected","platform":self.platform,"message":notice.unwrap_or_else(|| tr!("Local transcripts and client events; hook connection status is reported separately."))},"totals":projection.totals.json(),"quotas":quotas,"accounts":accounts,"sessions":sessions,"timeline":projection.timeline,"providers":providers,"clients":clients,"approvals":approvals,"requestDeliveries":deliveries,"settings":self.settings,"language":crate::l10n::current().code(),"capabilities":serde_json::from_str::<Value>(include_str!("../../../packages/protocol/capabilities.json")).expect("checked-in capability manifest"),"billing":billing,"relays":relays}),
-        )
+        Ok({
+            let mut snapshot = json!({"islandEvents":island_events,"schemaVersion":1,"statisticsRevision":self.statistics.revision,"sessionsRevision":self.sessions_revision,"sessionScope":"recent","indexing":indexing,"generatedAt":Utc::now().to_rfc3339(),"mode":if self.demo{"demo"}else{"live"},"connection":{"status":"connected","platform":self.platform,"message":notice.unwrap_or_else(|| tr!("Local transcripts and client events; hook connection status is reported separately."))},"totals":projection.totals.json(),"quotas":quotas,"accounts":accounts,"sessions":sessions,"timeline":projection.timeline,"providers":providers,"clients":clients,"approvals":approvals,"requestDeliveries":deliveries,"settings":self.settings,"language":crate::l10n::current().code(),"capabilities":serde_json::from_str::<Value>(include_str!("../../../packages/protocol/capabilities.json")).expect("checked-in capability manifest"),"billing":billing,"relays":relays,"apis":profiles});
+            // What the person asked to read again that is not read yet.
+            snapshot["accountsAsking"] = json!(self.accounts.asking);
+            snapshot
+        })
     }
 
     /// The time rates, forecasts and cost windows are worked out at: when what

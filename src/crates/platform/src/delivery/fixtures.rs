@@ -14,9 +14,13 @@ const PID: u32 = 4242;
 /// plan and its input, how it ended, or `None` while it still runs.
 pub type FakeLaunch = Box<dyn Fn(&CommandPlan, &str) -> Option<ProcessOutput> + Send + Sync>;
 
+/// What a command that is run to its end answers in a test.
+pub type FakeRun = Box<dyn Fn(&CommandPlan) -> ProcessOutput + Send + Sync>;
+
 /// Answers `claude --bg` and `claude stop` the way Claude Code 2.1.300 does on
 /// disk: a job state file, and a registry entry while its process lives. A
-/// launched client (Pi, OpenCode) does what `on_launch` says.
+/// launched client (Pi, OpenCode, Antigravity) does what `on_launch` says,
+/// and any other command answers what `on_run` does.
 pub struct FakeClaude {
     claude_config: PathBuf,
     pub calls: Mutex<Vec<Vec<String>>>,
@@ -24,6 +28,9 @@ pub struct FakeClaude {
     /// Each launch: its plan and its input.
     pub launches: Mutex<Vec<(CommandPlan, String)>>,
     pub on_launch: Mutex<Option<FakeLaunch>>,
+    /// What a client launched with `launch_printing` has printed.
+    pub prints: Mutex<String>,
+    pub on_run: Mutex<Option<FakeRun>>,
 }
 impl FakeClaude {
     pub fn new(claude_config: PathBuf) -> Self {
@@ -33,6 +40,8 @@ impl FakeClaude {
             opened: Mutex::new(Vec::new()),
             launches: Mutex::new(Vec::new()),
             on_launch: Mutex::new(None),
+            prints: Mutex::new(String::new()),
+            on_run: Mutex::new(None),
         }
     }
     pub fn launches(&self) -> Vec<(CommandPlan, String)> {
@@ -73,7 +82,14 @@ impl FakeClaude {
             .lock()
             .unwrap()
             .iter()
-            .filter(|call| call.first().map(String::as_str) == Some(first))
+            .filter(|call| {
+                let skip = if call.first().map(String::as_str) == Some("--permission-mode") {
+                    2
+                } else {
+                    0
+                };
+                call.get(skip).map(String::as_str) == Some(first)
+            })
             .count()
     }
     pub fn opened(&self) -> Vec<String> {
@@ -89,12 +105,17 @@ impl ProcessRunner for FakeClaude {
             stderr: Vec::new(),
             timed_out: false,
         };
-        match plan.arguments.first().map(String::as_str) {
+        // A start names its permission level first, as Claude Code takes it.
+        let arguments = match plan.arguments.first().map(String::as_str) {
+            Some("--permission-mode") => &plan.arguments[2.min(plan.arguments.len())..],
+            _ => &plan.arguments[..],
+        };
+        match arguments.first().map(String::as_str) {
             Some("--bg") => {
                 self.set_turn("working", Some("busy"));
                 Ok(output(0, format!("backgrounded · {JOB} · phone-task\n")))
             }
-            Some("stop") if plan.arguments.get(1).map(String::as_str) == Some(JOB) => {
+            Some("stop") if arguments.get(1).map(String::as_str) == Some(JOB) => {
                 let _ = fs::remove_file(self.registry_file());
                 let mut state = fs::read(self.state_file())
                     .ok()
@@ -104,7 +125,10 @@ impl ProcessRunner for FakeClaude {
                 atomic_json(&self.state_file(), &state).unwrap();
                 Ok(output(0, String::new()))
             }
-            _ => Ok(output(1, String::new())),
+            _ => Ok(match &*self.on_run.lock().unwrap() {
+                Some(answer) => answer(plan),
+                None => output(1, String::new()),
+            }),
         }
     }
     fn open(&self, uri: &str) -> Result<()> {
@@ -128,6 +152,16 @@ impl ProcessRunner for FakeClaude {
         }
         Ok(launched)
     }
+    fn launch_printing(
+        &self,
+        plan: &CommandPlan,
+        input: &str,
+        _folder: &std::path::Path,
+    ) -> Result<Launched> {
+        let launched = self.launch(plan, input)?;
+        launched.print(self.prints.lock().unwrap().as_bytes());
+        Ok(launched)
+    }
 }
 
 /// A home folder with Claude Code's settings trusting `~/project`, and an
@@ -149,13 +183,21 @@ impl StartFixture {
         fs::write(
             home.join(".claude.json"),
             serde_json::to_vec(
-                &json!({"projects":{home.to_string_lossy():{"hasTrustDialogAccepted":true}}}),
+                &json!({"projects":{super::starts::claude_key(&home):{"hasTrustDialogAccepted":true}}}),
             )
             .unwrap(),
         )
         .unwrap();
+        // Codex is looked for again when its path is gone, which would find
+        // whatever this computer has; a stand-in keeps the fixture's own.
+        let codex = Self::codex_at(&root);
+        crate::os::private_directory(codex.parent().unwrap()).unwrap();
+        crate::os::stand_in_executable(&codex).unwrap();
         let fake = Arc::new(FakeClaude::new(home.join(".claude")));
         Self { root, fake }
+    }
+    fn codex_at(root: &std::path::Path) -> PathBuf {
+        root.join(format!("bin/codex{}", std::env::consts::EXE_SUFFIX))
     }
     pub fn home(&self) -> PathBuf {
         self.root.join("home")
@@ -170,7 +212,7 @@ impl StartFixture {
             codex_data: self.home().join(".codex"),
             // Never executed: the fake runner answers instead.
             claude_executable: Some(self.root.join("bin/claude")),
-            codex_executable: Some(self.root.join("bin/codex")),
+            codex_executable: Some(Self::codex_at(&self.root)),
             antigravity_executable: None,
             claude_desktop: false,
             codex_desktop: false,
@@ -218,6 +260,8 @@ impl StartFixture {
             title: None,
             model: None,
             reasoning_effort: None,
+            app: None,
+            permission: None,
         }
     }
     pub fn saved_receipt(&self) -> StartReceipt {

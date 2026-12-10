@@ -5,6 +5,8 @@ pub(super) use super::generic::{
     global_pointer, panel_builder, set_drag_cursor, set_ignore_cursor,
 };
 use super::{LogicalRect, PointerKeys, Rect};
+#[path = "windows/backdrop.rs"]
+mod backdrop;
 #[path = "windows/displays.rs"]
 mod displays;
 #[path = "windows/focus_topmost.rs"]
@@ -41,6 +43,65 @@ pub(super) fn live_pointer_origin() -> bool {
     false
 }
 
+/// A HUD here is on every desktop as it is, but after the displays change
+/// (a screen unplugged, Open #251) Windows can stop showing a topmost window
+/// that is still visible, on screen and drawn: reapplying its z-order brings
+/// it back, while respecting focus-aware topmost rules. A hidden HUD stays
+/// hidden.
+pub(super) fn rejoin_desktops(window: &tauri::WebviewWindow) {
+    focus_topmost::sync_window(window, true, true);
+}
+
+pub(super) fn place(
+    window: &tauri::WebviewWindow,
+    frame: Rect,
+    canvas: Rect,
+    scale: f64,
+    mode: super::types::Mode,
+) -> Result<LogicalRect, String> {
+    focus_topmost::sync_window(window, true, false);
+    let placed = super::generic::place(window, frame, canvas, scale, mode)?;
+    focus_topmost::sync_window(window, true, false);
+    Ok(placed)
+}
+
+pub(super) fn shown(window: &tauri::WebviewWindow, configured_visible: bool) -> bool {
+    if !super::generic::shown(window, configured_visible) {
+        return false;
+    }
+    focus_topmost::sync_window(window, false, false);
+    true
+}
+
+/// Frosted glass (Acrylic) under a piece of the HUD, in a window of its own
+/// just below the HUD's. Answers that the system has it.
+pub(super) fn lay_glass(
+    window: &tauri::WebviewWindow,
+    key: String,
+    shape: Option<super::glass::GlassShape>,
+    dark: bool,
+    clear: bool,
+) -> bool {
+    let Ok(hud) = hwnd(window) else {
+        return false;
+    };
+    let raw = hud.0 as isize;
+    let scale = window.scale_factor().unwrap_or(1.);
+    let lay = move || {
+        let hud = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
+        let glass = crate::shell::accent::Glass {
+            dark,
+            regular: !clear,
+        };
+        backdrop::lay(hud, &key, shape, glass, scale);
+    };
+    if let Err(error) = window.run_on_main_thread(lay) {
+        eprintln!("Agent HUD glass: {error}");
+        return false;
+    }
+    true
+}
+
 pub(super) fn edge_hud_unsupported() -> Option<&'static str> {
     None
 }
@@ -53,33 +114,6 @@ fn hwnd(window: &tauri::WebviewWindow) -> Result<windows::Win32::Foundation::HWN
     Ok(windows::Win32::Foundation::HWND(
         raw as *mut core::ffi::c_void,
     ))
-}
-
-pub(super) fn place(
-    window: &tauri::WebviewWindow,
-    frame: Rect,
-    canvas: Rect,
-    scale: f64,
-    mode: super::types::Mode,
-) -> Result<LogicalRect, String> {
-    if let Ok(target) = hwnd(window) {
-        focus_topmost::sync(target, true);
-    }
-    let placed = super::generic::place(window, frame, canvas, scale, mode)?;
-    if let Ok(target) = hwnd(window) {
-        focus_topmost::sync(target, true);
-    }
-    Ok(placed)
-}
-
-pub(super) fn shown(window: &tauri::WebviewWindow, configured_visible: bool) -> bool {
-    if !super::generic::shown(window, configured_visible) {
-        return false;
-    }
-    if let Ok(target) = hwnd(window) {
-        focus_topmost::sync(target, false);
-    }
-    true
 }
 
 /// Gives the HUD the keyboard for a text field. Windows lets a background

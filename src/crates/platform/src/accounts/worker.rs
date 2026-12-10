@@ -5,12 +5,12 @@ use super::{
     PageReading, Providers, Shared,
 };
 use agent_hud_agents as agents;
-use agents::account::Provider;
+use agents::account::{Occasion, Provider};
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{atomic::Ordering, Arc, PoisonError},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// UsageRefresh.accountStepBudget: after this long of back-to-back readings the
@@ -23,6 +23,8 @@ enum Job {
         &'static str,
         &'static Provider,
         HashMap<String, Vec<PathBuf>>,
+        /// Whether the person asked for it.
+        bool,
     ),
     Page(&'static agents::account::StatusPage),
 }
@@ -93,7 +95,14 @@ pub(super) fn run(
                         // Consume the request this job serves. A callback arriving
                         // during I/O remains pending for the next permitted pass.
                         state.force.remove(selected.0);
-                        break Job::Account(selected.0, selected.1, state.account_homes.clone());
+                        let asked = state.asked.remove(selected.0);
+                        state.asking = asked.then_some(selected.0);
+                        break Job::Account(
+                            selected.0,
+                            selected.1,
+                            state.account_homes.clone(),
+                            asked,
+                        );
                     }
                     burst = None;
                     resume_at = Some(now + STEP_BUDGET);
@@ -110,7 +119,7 @@ pub(super) fn run(
         };
         burst.get_or_insert_with(Instant::now);
         let selected = match selected {
-            Job::Account(provider, facts, homes) => (provider, facts, homes),
+            Job::Account(provider, facts, homes, asked) => (provider, facts, homes, asked),
             Job::Page(page) => {
                 let attempted = Instant::now();
                 let summary = {
@@ -148,6 +157,9 @@ pub(super) fn run(
                 continue;
             }
         };
+        // The route the reading is made on, where the person chooses one.
+        let route = || agents::access::Access::BUILT_IN.route(selected.0);
+        let on = route();
         let attempted = Instant::now();
         let attempted_ms = chrono::Utc::now().timestamp_millis();
         // The gate, not the shared state or the Runtime, is held across the I/O.
@@ -166,7 +178,13 @@ pub(super) fn run(
                 off.notice = Some(agents::account::quota_reading::off_notice());
                 Ok(off)
             } else {
-                (selected.1.read)(&reading_context)
+                reading_context.occasion = if selected.3 {
+                    Occasion::Asked
+                } else {
+                    Occasion::Schedule
+                };
+                // In the provider's own order, or by the one way chosen.
+                agents::account::ways::read(selected.1, &reading_context)
             }
         };
         let (waker, copy) = {
@@ -174,15 +192,25 @@ pub(super) fn run(
             if state.stopped {
                 return;
             }
+            state.asking = None;
             // A removed home must not reappear when its in-flight read completes.
             if state.account_homes.get(selected.0) != selected.2.get(selected.0) {
                 continue;
             }
-            let spread = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos() as u64
-                % 61;
+            // Nor one made on a route that has been changed since; the change
+            // has another made (`update_routes`).
+            if on != route() {
+                continue;
+            }
+            // The next reading's spread, within the pace of the way it read.
+            let empty = agents::account::Reading::empty(selected.1.id);
+            let read = result
+                .as_ref()
+                .ok()
+                .or(state.entries.get(selected.1.id).map(|entry| &entry.reading))
+                .unwrap_or(&empty);
+            let pace = super::schedule::pace_of(&state.paces, selected.1.id, read);
+            let spread = agents::account::pace::draw(pace).as_secs();
             settle(
                 &mut state.entries,
                 selected.1,
@@ -190,9 +218,12 @@ pub(super) fn run(
                 (attempted, attempted_ms),
                 spread,
             );
-            let copy = saved
-                .is_none_or(|at| at.elapsed() >= restart_copy::SAVE_INTERVAL)
-                .then(|| restart_copy::copy(&state.entries, &state.account_homes));
+            // A reading the person asked for is kept at once, so a restart
+            // right after it does not fall back to what was there before.
+            let asked = selected.3;
+            let copy = (asked
+                || saved.is_none_or(|at| at.elapsed() >= restart_copy::SAVE_INTERVAL))
+            .then(|| restart_copy::copy(&state.entries, &state.account_homes));
             (state.waker.clone(), copy)
         };
         if let Some(copy) = copy {

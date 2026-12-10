@@ -2,7 +2,7 @@
 //! helper's record of their agent.
 use crate::{
     agents::{Agents, Process},
-    wire::{AgentCommand, ChoiceKind, PermissionAsk},
+    wire::{AgentCommand, ChoiceKind, PermissionAsk, TurnEnd},
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, DynConnectTo, RequestCancellation};
 use futures::future::{self, Either};
@@ -116,17 +116,56 @@ impl Link {
         });
     }
 
+    /// The agent's server said this of itself.
+    pub fn about(&self, about: crate::wire::AgentAbout) {
+        self.with(|_| self.agents.tell_about(&self.client, about));
+    }
+
+    /// Whether a second prompt went into `session` and has not ended: the
+    /// turn is its now.
+    pub fn steered(&self, session: &str) -> bool {
+        let steers = self.with(|process| process.steers.get(session).copied());
+        steers.flatten().unwrap_or(0) > 0
+    }
+
+    /// A second prompt into `session` ended, or was turned down. True when
+    /// another is still under way, which the session is left to.
+    pub fn steer_over(&self, session: &str) -> bool {
+        let left = self.with(|process| {
+            let left = process
+                .steers
+                .get(session)
+                .map_or(0, |count| count.saturating_sub(1));
+            match left {
+                0 => process.steers.remove(session),
+                _ => process.steers.insert(session.to_owned(), left),
+            };
+            left
+        });
+        left.unwrap_or(0) > 0
+    }
+
+    /// The turn Agent HUD sent into `session` ended so.
+    pub fn ended(&self, session: &str, end: TurnEnd) {
+        self.with(|process| {
+            process.closing.insert(session.to_owned());
+            self.agents.tell_end(&self.client, session, end);
+        });
+    }
+
     /// The order for `session` is done with, and the session closed.
     pub fn over(&self, session: &str) {
         self.with(|process| {
+            process.closing.remove(session);
             if process.turns.remove(session) == Some(true) {
                 self.agents.tell(&self.client, session, false);
             }
         });
     }
 
-    /// Keeps the process for the grace period after an order, and ends it
-    /// when none is under way then and none was done with meanwhile.
+    /// Keeps the process for the grace period after an order, its command's
+    /// own where it names one, and ends it when none is under way then and
+    /// none was done with meanwhile.
     pub async fn rest(&self) {
         let rests = self.with(|process| {
             process.rests += 1;
@@ -135,7 +174,8 @@ impl Link {
         let Some(rests) = rests else {
             return;
         };
-        async_io::Timer::after(self.agents.grace).await;
+        let own = self.command.grace_ms.map(Duration::from_millis);
+        async_io::Timer::after(own.unwrap_or(self.agents.grace)).await;
         self.end(|process| {
             process.turns.is_empty() && process.starting == 0 && process.rests == rests
         });

@@ -45,9 +45,10 @@ pub fn serve(
                 command,
                 folder,
                 text,
+                options,
             }) => {
                 let reply = replies.expect(id, &command.client);
-                agents.start(command, folder, text, reply);
+                agents.start(command, folder, text, options, reply);
             }
             Ok(Order::Send {
                 id,
@@ -55,15 +56,35 @@ pub fn serve(
                 session,
                 folder,
                 text,
+                options,
             }) => {
                 let reply = replies.expect(id, &command.client);
-                agents.send(command, session, folder, text, reply);
+                agents.send(command, session, folder, text, options, reply);
+            }
+            Ok(Order::Steer {
+                id,
+                command,
+                session,
+                text,
+            }) => {
+                let reply = replies.expect(id, &command.client);
+                agents.steer(command, session, text, reply);
             }
             Ok(Order::GiveUp { id }) => {
                 if let Some(client) = replies.give_up(id) {
                     agents.gave_up(&client);
                 }
             }
+            Ok(Order::Halt {
+                id,
+                command,
+                session,
+                folder,
+            }) => {
+                let reply = replies.expect(id, &command.client);
+                agents.halt(command, session, folder, reply);
+            }
+            Ok(Order::Cancel { client, session }) => agents.cancel(&client, session),
             Ok(Order::Answer { ask, option }) => asks.answer(ask, option),
             Ok(Order::Stop) => break,
             // Never the line or the parser's words for it: they can hold a

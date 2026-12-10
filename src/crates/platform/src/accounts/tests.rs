@@ -1,4 +1,4 @@
-use super::schedule::{due_after, MOST_BACKOFF};
+use super::schedule::{due_after, MOST_BACKOFF, MOST_TRANSIENT_BACKOFF};
 use super::settle::{failed_reading, retain_windows, settle};
 use super::*;
 use agents::account::Unread;
@@ -43,9 +43,12 @@ fn control() -> Control {
     Control {
         stopped: false,
         force: HashSet::new(),
+        asked: HashSet::new(),
+        asking: None,
         enabled: HashSet::new(),
         running: HashSet::new(),
         finished: HashMap::new(),
+        paces: HashMap::new(),
         entries: BTreeMap::new(),
         pages: HashMap::new(),
         account_homes: HashMap::new(),
@@ -105,6 +108,59 @@ fn callback_samples_age_and_expire_even_when_the_provider_cannot_be_read() {
         assert_eq!(projection.quotas[0]["observedAt"], stale);
         assert_eq!(projection.quotas[1]["id"], "native");
     }
+}
+
+#[test]
+fn only_stale_status_line_reports_say_where_a_new_one_comes_from() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("data");
+    let service = AccountService::with_readers(
+        data.clone(),
+        data,
+        HashSet::new(),
+        CollectionGate::default(),
+        &[],
+    )
+    .unwrap();
+    let now = chrono::Utc::now();
+    let at = |seconds| (now - chrono::Duration::seconds(seconds)).to_rfc3339();
+    let report = |id: &str, checked: &str| json!({"id":id,"source":"antigravity_cli","checkedAt":checked,"stale":false});
+    let notice = |accounts: Vec<Value>, failed: bool| {
+        let mut reading = AccountReading::empty("antigravity");
+        let mut accounts = accounts.into_iter();
+        reading.account = accounts.next();
+        reading.additional_accounts = accounts.collect();
+        reading.quotas =
+            vec![json!({"source":"antigravity_cli","observedAt":at(3600),"usedPercent":20})];
+        let mut state = service.shared.state.lock().unwrap();
+        state.enabled.insert("antigravity".into());
+        let mut read = entry(reading, Some(&now.to_rfc3339()), false);
+        read.failed = failed;
+        read.notice = failed.then(|| "It failed.".to_owned());
+        state.entries.insert("antigravity", read);
+        drop(state);
+        let projection = service.projection();
+        // Under each old report too, which is where the panel shows it.
+        for account in &projection.accounts {
+            let old = account["stale"] == true && account["source"] == "antigravity_cli";
+            assert_eq!(
+                account["notice"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("Out of date")),
+                old && !failed
+            );
+        }
+        projection.providers["antigravity"]["notice"].clone()
+    };
+    let out_of_date = notice(vec![report("a", &at(3600)), report("b", &at(600))], false);
+    assert!(out_of_date.as_str().unwrap().starts_with("Out of date"));
+    // One current report, or one account read some other way: not all old.
+    assert!(notice(vec![report("a", &at(3600)), report("b", &at(10))], false).is_null());
+    let native = json!({"id":"native","checkedAt":at(3600)});
+    assert!(notice(vec![report("a", &at(3600)), native], false).is_null());
+    // Nothing shown, or a failed read: the reading's own notice stands.
+    assert!(notice(vec![], false).is_null());
+    assert_eq!(notice(vec![report("a", &at(3600))], true), "It failed.");
 }
 
 #[test]
@@ -744,6 +800,45 @@ fn a_missed_answer_keeps_a_fresh_reading_as_it_was_and_backs_off() {
 }
 
 #[test]
+fn a_failure_that_passes_by_itself_waits_no_longer_than_five_minutes() {
+    let now = Instant::now();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut passing = entry(AccountReading::empty("antigravity"), None, false);
+    for _ in 0..13 {
+        failed_reading(
+            &mut passing,
+            Unread::transient("no service yet"),
+            now,
+            now_ms,
+        );
+    }
+    assert_eq!(
+        passing.failure,
+        Some("transient"),
+        "and it is not shown as one that stays"
+    );
+    let wait = due_after(facts("antigravity"), &passing, &control());
+    assert!(
+        wait > Duration::from_secs(60) && wait <= MOST_TRANSIENT_BACKOFF,
+        "{wait:?}"
+    );
+    // One that stays backs off as far as before.
+    let mut refused = entry(AccountReading::empty("antigravity"), None, false);
+    for _ in 0..13 {
+        failed_reading(
+            &mut refused,
+            Unread::Failed("the service refused the token".into()),
+            now,
+            now_ms,
+        );
+    }
+    assert!(
+        due_after(facts("antigravity"), &refused, &control()) > MOST_TRANSIENT_BACKOFF,
+        "a failure that stays waits longer than five minutes"
+    );
+}
+
+#[test]
 fn an_old_reading_or_a_sign_out_shows_the_failure_at_once() {
     let now = Instant::now();
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1049,6 +1144,38 @@ fn changing_pis_quota_reading_reads_codex_again() {
 }
 
 #[test]
+fn grok_bot_consent_is_separate_and_rechecks_the_bot_in_both_directions() {
+    use agents::account::Host;
+    let directory = tempfile::tempdir().unwrap();
+    let service = AccountService::with_readers(
+        directory.path().join("home"),
+        directory.path().join("data"),
+        HashSet::new(),
+        CollectionGate::default(),
+        &[],
+    )
+    .unwrap();
+    let setting = agents::grok::account::CONSENT;
+    assert!(!service.context.consented(setting));
+    for enabled in [true, false] {
+        service.shared.state.lock().unwrap().entries.insert(
+            "grok-bot",
+            entry(AccountReading::empty("grok-bot"), None, true),
+        );
+        service.update_sources(&json!({
+            "settings": {(setting): enabled},
+            "providers": [{"id":"grok-bot", "enabled":true, "detected":true}],
+            "sessions": [],
+        }));
+        assert_eq!(service.context.consented(setting), enabled);
+        assert!(!service.context.consented(agents::copilot::account::CONSENT));
+        let mut state = service.shared.state.lock().unwrap();
+        assert!(!state.entries.contains_key("grok-bot"));
+        assert!(state.force.remove("grok-bot"));
+    }
+}
+
+#[test]
 fn changing_cursors_quota_reading_reads_cursor_and_grok_bot_again() {
     let directory = tempfile::tempdir().unwrap();
     let service = AccountService::with_readers(
@@ -1079,4 +1206,250 @@ fn changing_cursors_quota_reading_reads_cursor_and_grok_bot_again() {
         assert!(state.force.contains(provider), "{provider}");
     }
     assert!(state.entries.contains_key("codex") && !state.force.contains("codex"));
+}
+
+static OCCASIONS: Mutex<Vec<agents::account::Occasion>> = Mutex::new(Vec::new());
+
+#[test]
+fn only_a_refresh_the_person_asked_for_is_told_to_the_reader_as_one() {
+    use agents::account::Occasion;
+    fn noted(host: &dyn agents::Host) -> Result<AccountReading, Unread> {
+        OCCASIONS.lock().unwrap().push(host.occasion());
+        Ok(AccountReading::empty("claude"))
+    }
+    static NOTED: Provider = Provider::new("claude", noted);
+    static READERS: [&Provider; 1] = [&NOTED];
+    let directory = tempfile::tempdir().unwrap();
+    let service = AccountService::with_readers(
+        directory.path().join("home"),
+        directory.path().join("data"),
+        HashSet::from(["claude".to_owned()]),
+        CollectionGate::default(),
+        &READERS,
+    )
+    .unwrap();
+    // The entry lands after the reader ran: each step waits for it, then
+    // moves it back past the 60 s between readings.
+    let ran = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut state = service.shared.state.lock().unwrap();
+            if OCCASIONS.lock().unwrap().len() == count {
+                if let Some(entry) = state.entries.get_mut("claude") {
+                    if entry.attempted.elapsed() < Duration::from_secs(60) {
+                        entry.attempted -= Duration::from_secs(90);
+                        return;
+                    }
+                }
+            }
+            drop(state);
+            assert!(Instant::now() < deadline, "reading {count} arrives");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    ran(1);
+    // A client's callback forces a reading, and nobody asked for it.
+    service.account_changed("claude");
+    ran(2);
+    service.refresh();
+    ran(3);
+    // The refresh is spent, also once a changed setting dropped the entry.
+    service.shared.state.lock().unwrap().entries.clear();
+    service.account_changed("claude");
+    ran(4);
+    service.stop();
+    assert_eq!(
+        *OCCASIONS.lock().unwrap(),
+        [
+            Occasion::Schedule,
+            Occasion::Schedule,
+            Occasion::Asked,
+            Occasion::Schedule
+        ]
+    );
+}
+
+/// What the other route read goes at once, with a refresh asked for on it;
+/// the same route again changes nothing, and nor does another agent.
+#[test]
+fn a_changed_route_drops_what_the_other_one_read() {
+    use agents::antigravity::routes::{AGY, LANGUAGE_SERVER};
+    fn read(_: &dyn agents::Host) -> Result<AccountReading, Unread> {
+        Ok(AccountReading::empty("antigravity"))
+    }
+    static READER: Provider = Provider::new("antigravity", read);
+    static READERS: [&Provider; 1] = [&READER];
+    let directory = tempfile::tempdir().unwrap();
+    let service = AccountService::with_readers(
+        directory.path().join("home"),
+        directory.path().join("data"),
+        HashSet::from(["antigravity".to_owned()]),
+        CollectionGate::default(),
+        &READERS,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while service.shared.state.lock().unwrap().entries.is_empty() {
+        assert!(Instant::now() < deadline, "the first reading arrives");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Stopped, so nothing reads again and what is dropped stays so.
+    service.stop();
+    let entry = || service.shared.state.lock().unwrap().entries.len();
+    let taken = service
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .remove("antigravity");
+    let mut kept = taken;
+    for (routes, dropped) in [
+        (vec![], false),
+        (vec![&AGY], true),
+        (vec![&AGY], false),
+        (vec![&LANGUAGE_SERVER], true),
+        (vec![], true),
+    ] {
+        {
+            let mut state = service.shared.state.lock().unwrap();
+            if let Some(entry) = kept.take() {
+                state.entries.insert("antigravity", entry);
+            }
+            state.force.clear();
+            state.asked.insert("antigravity".into());
+        }
+        let before = entry();
+        service.update_routes(routes.clone());
+        let mut state = service.shared.state.lock().unwrap();
+        assert_eq!(state.force.contains("antigravity"), dropped, "{routes:?}");
+        assert_eq!(!state.asked.contains("antigravity"), dropped, "{routes:?}");
+        assert!(!dropped || state.entries.is_empty());
+        assert!(dropped || state.entries.len() == before);
+        kept = state.entries.remove("antigravity");
+    }
+}
+
+#[path = "quota_sources_tests.rs"]
+mod quota_sources;
+
+#[test]
+fn each_provider_reads_at_its_own_pace_and_a_refresh_is_not_held_back() {
+    use agents::account::pace::{Every, Pace};
+    let mut state = control();
+    let fresh = entry(
+        AccountReading::empty("codex"),
+        Some("2026-12-09T03:00:00Z"),
+        false,
+    );
+    // An hour: the step, no sooner.
+    state.paces.insert(
+        "codex".into(),
+        Pace {
+            every: Every::H1,
+            spread: true,
+        },
+    );
+    let hour = due_after(facts("codex"), &fresh, &state);
+    assert!(hour > Duration::from_secs(3_595) && hour <= Duration::from_secs(3_600));
+    // 15 s: a third of it apart, and the step.
+    state.paces.insert(
+        "codex".into(),
+        Pace {
+            every: Every::S15,
+            spread: false,
+        },
+    );
+    let quick = due_after(facts("codex"), &fresh, &state);
+    assert!(quick > Duration::from_secs(14) && quick <= Duration::from_secs(15));
+    // Only on refresh: no timer, and a turn's end reads nothing.
+    state.paces.insert(
+        "codex".into(),
+        Pace {
+            every: Every::Manual,
+            spread: true,
+        },
+    );
+    state
+        .finished
+        .insert("codex".into(), fresh.attempted_ms + 1);
+    assert!(due_after(facts("codex"), &fresh, &state) > Duration::from_secs(86_400));
+    let restored = entry(
+        AccountReading::empty("codex"),
+        Some("2026-12-09T03:00:00Z"),
+        true,
+    );
+    assert!(due_after(facts("codex"), &restored, &state) > Duration::from_secs(86_400));
+    // A refresh the person asked for reads at once, even just after a reading.
+    state.force.insert("codex".into());
+    state.asked.insert("codex".into());
+    assert_eq!(due_after(facts("codex"), &fresh, &state), Duration::ZERO);
+    // One a setting forced keeps the spacing.
+    state.asked.clear();
+    let forced = due_after(facts("codex"), &fresh, &state);
+    assert!(forced > Duration::from_secs(59) && forced <= Duration::from_secs(60));
+}
+
+#[test]
+fn rows_read_through_agy_usage_go_stale_by_their_own_pace() {
+    use agents::account::pace::{Every, Pace, ANTIGRAVITY_USAGE};
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("data");
+    let service = AccountService::with_readers(
+        data.clone(),
+        data,
+        HashSet::new(),
+        CollectionGate::default(),
+        &[],
+    )
+    .unwrap();
+    let now = chrono::Utc::now();
+    let ago = |minutes| (now - chrono::Duration::minutes(minutes)).to_rfc3339();
+    let usage = json!({"id": "usage"});
+    let quota = |at: String| json!({"id":"q","source":"antigravity_cli","observedAt":at,"usedPercent":20,"status":"normal","readFrom":usage});
+    let status = |minutes| {
+        let mut reading = AccountReading::empty("antigravity");
+        reading.account = Some(
+            json!({"id":"a","source":"antigravity_cli","checkedAt":ago(minutes),"readFrom":usage}),
+        );
+        reading.quotas = vec![quota(ago(minutes))];
+        {
+            let mut state = service.shared.state.lock().unwrap();
+            state.enabled.insert("antigravity".into());
+            state.entries.insert(
+                "antigravity",
+                entry(reading, Some(&now.to_rfc3339()), false),
+            );
+        }
+        service.projection().quotas[0]["status"].clone()
+    };
+    // Five minutes and its spread, read six minutes ago: still fresh.
+    service.shared.state.lock().unwrap().paces.insert(
+        ANTIGRAVITY_USAGE.into(),
+        Pace {
+            every: Every::M5,
+            spread: true,
+        },
+    );
+    assert_eq!(status(6), "normal");
+    assert_eq!(status(9), "stale");
+    // Only on refresh: never by its age.
+    service.shared.state.lock().unwrap().paces.clear();
+    assert_eq!(status(60), "normal");
+}
+
+#[test]
+fn a_refresh_asks_only_for_what_the_worker_reads() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("data");
+    let service = AccountService::with_readers(
+        data.clone(),
+        data,
+        HashSet::from(["pi".to_owned()]),
+        CollectionGate::default(),
+        &[],
+    )
+    .unwrap();
+    service.refresh();
+    assert!(service.projection().asking.is_empty());
 }

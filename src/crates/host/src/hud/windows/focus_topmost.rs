@@ -1,6 +1,7 @@
 //! Keep the Windows HUD topmost only while Antigravity or Codex holds focus.
-//! When focus moves elsewhere, drop the topmost flag and place the HUD behind
-//! other normal windows so it never overlays unrelated apps.
+//! When focus moves elsewhere, drop the topmost flag and place the HUD (and
+//! any Acrylic glass backdrops under it) behind other normal windows so it never
+//! overlays unrelated apps.
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock, PoisonError},
@@ -14,8 +15,9 @@ use windows::{
             PROCESS_QUERY_LIMITED_INFORMATION,
         },
         UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId, SetWindowPos, HWND_BOTTOM,
-            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
+            HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW,
         },
     },
 };
@@ -31,10 +33,24 @@ fn states() -> &'static Mutex<HashMap<isize, WindowZState>> {
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(in crate::hud) fn sync(hud: HWND, force: bool) {
+pub(super) fn is_topmost(hud: HWND) -> bool {
+    let hud_raw = hud.0 as isize;
+    states()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&hud_raw)
+        .and_then(|state| state.topmost)
+        .unwrap_or(false)
+}
+
+pub(in crate::hud) fn sync_window(window: &tauri::WebviewWindow, force: bool, show: bool) {
+    let Ok(raw_handle) = window.hwnd() else {
+        return;
+    };
+    let hud_raw = raw_handle.0 as isize;
+    let hud = HWND(hud_raw as *mut core::ffi::c_void);
     let foreground = unsafe { GetForegroundWindow() };
     let fg_raw = foreground.0 as isize;
-    let hud_raw = hud.0 as isize;
 
     let mut map = states().lock().unwrap_or_else(PoisonError::into_inner);
     let entry = map.entry(hud_raw).or_default();
@@ -50,21 +66,37 @@ pub(in crate::hud) fn sync(hud: HWND, force: bool) {
         foreground_is_target(foreground)
     };
 
+    let changed = entry.topmost != Some(should_topmost);
     entry.last_foreground = fg_raw;
     entry.topmost = Some(should_topmost);
     drop(map);
 
-    apply_z_order(hud, should_topmost);
+    if !force && !changed {
+        return;
+    }
+
+    let apply = move || {
+        let hud = HWND(hud_raw as *mut core::ffi::c_void);
+        if show && !unsafe { IsWindowVisible(hud).as_bool() } {
+            return;
+        }
+        apply_z_order(hud, should_topmost, show);
+        super::backdrop::restack(hud, should_topmost);
+    };
+    if let Err(error) = window.run_on_main_thread(apply) {
+        eprintln!("Agent HUD topmost: {error}");
+    }
 }
 
-fn apply_z_order(hud: HWND, topmost: bool) {
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+fn apply_z_order(hud: HWND, topmost: bool, show: bool) {
+    let base = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let flags = if show { base | SWP_SHOWWINDOW } else { base };
     unsafe {
         if topmost {
             let _ = SetWindowPos(hud, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
         } else {
             let _ = SetWindowPos(hud, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
-            let _ = SetWindowPos(hud, Some(HWND_BOTTOM), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hud, Some(HWND_BOTTOM), 0, 0, 0, 0, base);
         }
     }
 }

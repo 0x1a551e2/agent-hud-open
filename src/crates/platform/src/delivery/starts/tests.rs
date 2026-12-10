@@ -2,12 +2,14 @@ use super::super::fixtures::{StartFixture, JOB, REQUEST, SESSION};
 use super::*;
 use serde_json::json;
 
+mod antigravity_cli;
 #[cfg(windows)]
 #[path = "tests/codex_projects.rs"]
 mod codex_test_host;
 #[cfg(unix)]
 #[path = "tests/unix.rs"]
 mod codex_test_host;
+mod kept;
 use codex_test_host::{mock_empty_codex_projects, CODEX_WITHOUT_DESKTOP};
 
 #[test]
@@ -126,7 +128,13 @@ fn a_claude_start_moves_only_where_the_desktop_app_is_installed() {
     assert!(receipt.handoff_pending);
     assert_eq!(
         fixture.fake.calls.lock().unwrap()[0],
-        vec!["--bg", "--", "Look at the failing test"]
+        vec![
+            "--permission-mode",
+            "default",
+            "--bg",
+            "--",
+            "Look at the failing test"
+        ]
     );
     // The receipt is on disk, so a relaunch finds the move it still owes.
     let relaunched = fixture.starts();
@@ -230,11 +238,13 @@ fn without_project(request_id: &str) -> StartRequest {
         title: None,
         model: None,
         reasoning_effort: None,
+        app: None,
+        permission: None,
     }
 }
 
 #[test]
-fn codex_desktop_refuses_either_start_selection_before_creating_a_receipt() {
+fn codex_refuses_either_start_selection_before_creating_a_receipt() {
     let fixture = StartFixture::new();
     fixture.install("Codex.app", false, true);
     let mut starts = fixture.starts();
@@ -249,10 +259,32 @@ fn codex_desktop_refuses_either_start_selection_before_creating_a_receipt() {
             ..without_project(REQUEST)
         };
         assert!(
-            matches!(starts.start(request), Err(Failure::Unsupported(message)) if message.contains("Codex Desktop"))
+            matches!(starts.start(request), Err(Failure::Unsupported(message)) if message.contains("the Codex that takes it"))
         );
         assert!(fs::read_dir(fixture.receipts()).unwrap().next().is_none());
     }
+}
+
+#[test]
+fn claude_desktop_refuses_a_named_model_before_creating_a_receipt() {
+    let fixture = StartFixture::new();
+    let starts = fixture.starts();
+    assert!(starts.model_at_start(Provider::Claude));
+    fixture.install("Claude.app", false, true);
+    let mut starts = fixture.starts();
+    starts.update_offers(&fixture.sessions());
+    // The desktop app takes the session in after its first turn and runs
+    // the rest in the model chosen in the app.
+    assert!(!starts.model_at_start(Provider::Claude));
+    let request = StartRequest {
+        model: Some("haiku".into()),
+        ..without_project(REQUEST)
+    };
+    assert!(
+        matches!(starts.start(request), Err(Failure::Unsupported(message)) if message.contains("Claude desktop app"))
+    );
+    assert!(fs::read_dir(fixture.receipts()).unwrap().next().is_none());
+    assert!(fixture.fake.calls.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -278,9 +310,9 @@ fn claude_offers_a_task_with_no_project_like_codex() {
 #[test]
 fn the_first_claude_task_with_no_project_trusts_the_task_folder() {
     let fixture = StartFixture::new();
-    // This is a JSON object key, so use native separators in its spelling.
+    // The key as Claude Code spells a folder in its settings.
     let root = fixture.root.join("tasks").join("claude");
-    let key = root.to_string_lossy().into_owned();
+    let key = claude_key(&root);
     let mut starts = fixture.starts();
     starts.update_offers(&fixture.sessions());
 
@@ -289,13 +321,13 @@ fn the_first_claude_task_with_no_project_trusts_the_task_folder() {
     assert!(root.join(REQUEST).is_dir());
     assert_eq!(
         fixture.fake.calls.lock().unwrap()[0],
-        vec!["--bg", "--", "Plan a trip"]
+        vec!["--permission-mode", "default", "--bg", "--", "Plan a trip"]
     );
     let after = settings(&fixture);
     assert_eq!(after["projects"][&key]["hasTrustDialogAccepted"], true);
     assert_eq!(after["projects"][&key]["allowedTools"], json!([]));
     // The folders Claude Code trusted before stay trusted.
-    let home = fixture.home().to_string_lossy().into_owned();
+    let home = claude_key(&fixture.home());
     assert_eq!(after["projects"][&home]["hasTrustDialogAccepted"], true);
 
     // Later tasks find it trusted and leave the settings as they are.
@@ -314,13 +346,8 @@ fn the_first_claude_task_with_no_project_trusts_the_task_folder() {
 #[test]
 fn trusting_the_task_folder_keeps_what_claude_code_wrote() {
     let fixture = StartFixture::new();
-    let root = fixture
-        .root
-        .join("tasks")
-        .join("claude")
-        .to_string_lossy()
-        .into_owned();
-    let home = fixture.home().to_string_lossy().into_owned();
+    let root = claude_key(&fixture.root.join("tasks").join("claude"));
+    let home = claude_key(&fixture.home());
     fs::write(
         fixture.home().join(".claude.json"),
         serde_json::to_vec(&json!({
@@ -355,7 +382,7 @@ fn trusting_the_task_folder_keeps_what_claude_code_wrote() {
 fn trusting_the_task_folder_changes_only_its_entry() {
     let fixture = StartFixture::new();
     let root = fixture.root.join("tasks").join("claude");
-    let key = serde_json::to_string(&root.to_string_lossy()).unwrap();
+    let key = serde_json::to_string(&claude_key(&root)).unwrap();
     let file = fixture.home().join(".claude.json");
     // Claude Code's own order, not alphabetical.
     let before = format!(
@@ -393,12 +420,8 @@ fn settings_that_do_not_read_are_left_alone() {
 #[test]
 fn launch_trusts_the_task_folder_only_where_claude_code_is_set_up() {
     let fixture = StartFixture::new();
-    let key = fixture
-        .root
-        .join("tasks")
-        .join("claude")
-        .to_string_lossy()
-        .into_owned();
+    // As Claude Code looks it up: with forward slashes on Windows.
+    let key = super::claude_key(&fixture.root.join("tasks").join("claude"));
     fixture.starts().trust_task_folder().unwrap();
     assert_eq!(
         settings(&fixture)["projects"][&key]["hasTrustDialogAccepted"],
@@ -409,7 +432,8 @@ fn launch_trusts_the_task_folder_only_where_claude_code_is_set_up() {
     let fixture = StartFixture::new();
     let before = fs::read(fixture.home().join(".claude.json")).unwrap();
     let mut config = fixture.config();
-    config.claude_executable = None;
+    // Fixed as none: None would look on this computer.
+    config.claude_executable = Some(PathBuf::new());
     SessionStarts::with_runner(config, fixture.receipts(), fixture.fake.clone())
         .unwrap()
         .trust_task_folder()
@@ -877,6 +901,7 @@ fn windows_desktop_executables_and_packages_are_matched_per_provider() {
     let antigravity_exe = touch("antigravity/Antigravity.exe");
     let antigravity_ide_exe = touch("Antigravity IDE/Antigravity IDE.exe");
     let deepseek_exe = touch("DeepSeek Harness/DeepSeek Harness.exe");
+    let deepseek_next_exe = touch("DSH NEXT/DSH NEXT.exe");
     let codex_exe = touch("Codex/Codex.exe");
     let claude_exe = touch("Claude/Claude.exe");
     let claude_store = apps_dir.join("Packages/Claude_pzs8sxrjxfjjc");
@@ -908,6 +933,19 @@ fn windows_desktop_executables_and_packages_are_matched_per_provider() {
     assert!(desktop_in(
         std::slice::from_ref(&deepseek_exe),
         Provider::DeepSeek
+    ));
+    // Harness's 2.x build, DSH NEXT, as a program or the folder holding it.
+    assert!(desktop_in(
+        std::slice::from_ref(&deepseek_next_exe),
+        Provider::DeepSeek
+    ));
+    assert!(desktop_in(
+        &[deepseek_next_exe.parent().unwrap().to_path_buf()],
+        Provider::DeepSeek
+    ));
+    assert!(!desktop_in(
+        std::slice::from_ref(&deepseek_next_exe),
+        Provider::Codex
     ));
     assert!(desktop_in(
         std::slice::from_ref(&codex_exe),
@@ -964,6 +1002,7 @@ fn starts_closed_for_agents_stay_open_to_the_person() {
         uses: &[Use::Starts],
         by: &[By::Agent],
         basis: Basis::Unclear,
+        opened_by: &[],
         policy: "",
         about: None,
         checked: "",
@@ -1016,12 +1055,16 @@ fn a_closed_client_starts_nothing_and_lists_no_models() {
         title: None,
         model: None,
         reasoning_effort: None,
+        app: None,
+        permission: None,
     };
     let offer = StartOffer {
         provider: Provider::Antigravity,
         folders: Vec::new(),
         without_folder: true,
         app: "cli".into(),
+        apps: Vec::new(),
+        permissions: Vec::new(),
     };
     assert!(matches!(
         starts.start_with(request, &[offer]),
@@ -1065,4 +1108,223 @@ fn desktop_detection_caches_live_probes_until_ttl_expires() {
         },)
     );
     assert_eq!(probes, 2, "once TTL expires, re-probes live desktop state");
+}
+
+/// The same folder, as a caller's client may spell it: a trailing
+/// separator, or written in full instead of under `~`.
+#[test]
+fn an_offered_folder_is_matched_by_another_spelling_of_it() {
+    let fixture = StartFixture::new();
+    let starts = fixture.starts();
+    let project = starts.written(&fixture.home().join("project"));
+    assert_eq!(project, "~/project");
+    for spelling in [
+        format!("{project}/"),
+        fixture
+            .home()
+            .join("project")
+            .to_string_lossy()
+            .into_owned(),
+    ] {
+        assert_eq!(
+            starts
+                .offered_named(&spelling, std::slice::from_ref(&project))
+                .as_deref(),
+            Some(project.as_str()),
+            "{spelling} names the offered folder"
+        );
+    }
+    assert_eq!(
+        starts.offered_named("", std::slice::from_ref(&project)),
+        None
+    );
+    assert_eq!(
+        starts.offered_named(
+            &fixture.home().join("elsewhere").to_string_lossy(),
+            &[project]
+        ),
+        None
+    );
+}
+
+/// A start asked for in another spelling lands in the folder the client was
+/// offered, not in a second name for it.
+#[test]
+fn a_start_takes_an_offered_folder_spelled_another_way() {
+    let fixture = StartFixture::new();
+    let mut starts = fixture.starts();
+    starts.update_offers(&fixture.sessions());
+    let mut request = fixture.request();
+    request.folder = format!("{}/project/", fixture.home().to_string_lossy());
+    let receipt = starts.start(request).unwrap();
+    assert_eq!(receipt.state, "started");
+    assert_eq!(receipt.session_id.as_deref(), Some(SESSION));
+}
+
+/// The folder reached through a link (a junction on Windows, a symbolic link
+/// elsewhere) is the folder it names, not another one.
+#[cfg(windows)]
+#[path = "tests/link_windows.rs"]
+mod link_test;
+#[cfg(unix)]
+#[path = "tests/link_unix.rs"]
+mod link_test;
+
+/// With both Claude's command line and its desktop app, a start names
+/// where it runs: on the command line it keeps a named model and permission
+/// level and moves nowhere; in the app it keeps a permission level, which
+/// the app keeps when it takes the session in, but no model, and moves.
+#[test]
+fn a_claude_start_on_the_command_line_keeps_its_model_and_permission_level() {
+    let fixture = StartFixture::new();
+    fixture.install("Claude.app", false, true);
+    let mut starts = fixture.starts();
+    starts.update_offers(&fixture.sessions());
+    let offer = starts.update_offers_ref()[0].clone();
+    assert_eq!(
+        offer.app, "desktop",
+        "unchanged for a start that names none"
+    );
+    assert_eq!(offer.apps, ["cli", "desktop"]);
+    let choices = starts
+        .choices(Some(&offer), Provider::Claude, false)
+        .unwrap();
+    assert_eq!(choices.apps[0].app, StartApp::Cli);
+    assert!(choices.apps[0].model_at_start);
+    let levels: Vec<_> = choices.apps[0]
+        .permissions
+        .iter()
+        .map(|l| l.id.as_str())
+        .collect();
+    assert_eq!(
+        levels,
+        [
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "bypassPermissions"
+        ]
+    );
+    let unasked: Vec<_> = choices.apps[0]
+        .permissions
+        .iter()
+        .filter(|l| l.never_asks)
+        .map(|l| l.id.as_str())
+        .collect();
+    assert_eq!(unasked, ["auto", "bypassPermissions"]);
+    assert!(!choices.apps[1].model_at_start);
+    assert_eq!(choices.apps[1].permissions, choices.apps[0].permissions);
+
+    let receipt = starts
+        .start(StartRequest {
+            model: Some("opus".into()),
+            permission: Some("plan".into()),
+            app: Some(StartApp::Cli),
+            ..fixture.request()
+        })
+        .unwrap();
+    assert!(!receipt.handoff_pending);
+    assert_eq!(
+        fixture.fake.calls.lock().unwrap()[0],
+        vec![
+            "--model",
+            "opus",
+            "--permission-mode",
+            "plan",
+            "--bg",
+            "--",
+            "Look at the failing test"
+        ]
+    );
+
+    // In the app the job starts in the level: the app keeps the mode the
+    // session started in when it takes it in.
+    starts
+        .start(StartRequest {
+            permission: Some("default".into()),
+            app: Some(StartApp::Desktop),
+            ..without_project("44444444-4444-4444-8444-444444444444")
+        })
+        .unwrap();
+    let calls = fixture.fake.calls.lock().unwrap().clone();
+    let call = calls
+        .iter()
+        .rev()
+        .find(|call| call.iter().any(|a| a == "--bg"));
+    assert_eq!(call.unwrap()[..3], ["--permission-mode", "default", "--bg"]);
+
+    // A level the client does not offer is refused, on either way.
+    for (permission, app) in [
+        ("dangerously-everything", StartApp::Cli),
+        ("dontAsk", StartApp::Desktop),
+    ] {
+        let request = StartRequest {
+            permission: Some(permission.into()),
+            app: Some(app),
+            ..without_project("33333333-3333-4333-8333-333333333333")
+        };
+        assert!(matches!(
+            starts.start(request),
+            Err(Failure::Unsupported(_))
+        ));
+    }
+}
+
+/// Without the desktop app there is one way only, and naming the app fails.
+#[test]
+fn a_start_cannot_name_an_app_that_is_not_here() {
+    let fixture = StartFixture::new();
+    let mut starts = fixture.starts();
+    starts.update_offers(&fixture.sessions());
+    assert!(starts.update_offers_ref()[0].apps.is_empty());
+    let request = StartRequest {
+        app: Some(StartApp::Desktop),
+        ..fixture.request()
+    };
+    assert!(matches!(
+        starts.start(request),
+        Err(Failure::Unsupported(_))
+    ));
+}
+
+/// Codex's presets go with `thread/start`; its full access is not one.
+#[test]
+fn codex_permission_levels_are_its_own_presets() {
+    let request = |permission: &str| StartRequest {
+        provider: Provider::Codex,
+        permission: Some(permission.into()),
+        ..StartFixture::new().request()
+    };
+    let params =
+        crate::delivery::codex::thread_start(&std::env::temp_dir(), &request("auto"), None);
+    assert_eq!(params["approvalPolicy"], "on-request");
+    assert_eq!(params["sandbox"], "workspace-write");
+    let params =
+        crate::delivery::codex::thread_start(&std::env::temp_dir(), &request("read-only"), None);
+    assert_eq!(params["sandbox"], "read-only");
+    let params =
+        crate::delivery::codex::thread_start(&std::env::temp_dir(), &request("danger"), None);
+    assert!(params.get("sandbox").is_none());
+}
+
+/// A start that names no level runs in the client's own default, one of the
+/// levels it offers: Claude Code's `default` (also when the desktop app
+/// takes the session in, which keeps the mode), Codex's `auto` (on request,
+/// in the workspace), which `thread/start` keeps with the thread, not an
+/// agent whose start carries no level. The default is what the person's
+/// picker preselects.
+#[test]
+fn a_start_that_names_no_level_runs_in_the_clients_own_default() {
+    let fixture = StartFixture::new();
+    let starts = fixture.starts();
+    let level = |provider| starts.default_level(provider);
+    assert_eq!(level(Provider::Claude).as_deref(), Some("default"));
+    assert_eq!(level(Provider::Codex).as_deref(), Some("auto"));
+    assert_eq!(level(Provider::DeepSeek), None);
+    for provider in [Provider::Claude, Provider::Codex] {
+        let levels = starts.permission_levels(provider);
+        let preselected = level(provider);
+        assert!(levels.iter().any(|l| Some(&l.id) == preselected.as_ref()));
+    }
 }

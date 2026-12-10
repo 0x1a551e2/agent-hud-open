@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
 /// Raised with every change the other side could misread.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 3;
 
 /// From the app to the helper.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,6 +30,10 @@ pub enum Order {
         command: AgentCommand,
         folder: PathBuf,
         text: String,
+        /// Set on the new session before its first prompt, in this order:
+        /// the agent's own option ids and values (`session/set_config_option`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<SessionOption>,
     },
     /// `text` into the existing `session`, opened in `folder` for it.
     /// Replied to once the agent took it.
@@ -39,17 +43,53 @@ pub enum Order {
         session: String,
         folder: PathBuf,
         text: String,
+        /// Set on the session first, in this order, as for `Start`: a mode
+        /// the person changed it to since (`session/set_config_option`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<SessionOption>,
+    },
+    /// `text` into the turn Agent HUD sent that runs in `session`, which is
+    /// open: a second prompt, which an agent that takes one goes on with in
+    /// place of the first (Antigravity). Replied to once the agent took it;
+    /// `Failed` where no such turn runs.
+    Steer {
+        id: u64,
+        command: AgentCommand,
+        session: String,
+        text: String,
     },
     /// The app waits no longer for the order `id`, which gets its reply at
     /// once. `Failed` when its words had not left for the agent, or it had
     /// turned them down: they never leave again. `Uncertain` otherwise.
     GiveUp { id: u64 },
+    /// Stop a turn that a run of Agent HUD's which is over left in
+    /// `session`: an agent may go on with such a turn by itself when its
+    /// server starts again. The session is opened in `folder`, its turn
+    /// cancelled, and it is closed. Replied to once that is done.
+    Halt {
+        id: u64,
+        command: AgentCommand,
+        session: String,
+        folder: PathBuf,
+    },
+    /// Stop the turn Agent HUD sent that runs in `client`'s `session`, as
+    /// the protocol's `session/cancel` does. Nothing is replied: the turn's
+    /// end says how it ended. Nothing happens where no such turn runs.
+    Cancel { client: String, session: String },
     /// The person's answer to `Event::Ask`: an option's id, or null to
     /// cancel the request.
     Answer { ask: u64, option: Option<String> },
     /// Close every open session, end every agent and exit. The end of the
     /// input means the same.
     Stop,
+}
+
+/// One of a session's options as the agent names it (`configOptions`), and
+/// the value it is set to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOption {
+    pub id: String,
+    pub value: String,
 }
 
 /// From the helper to the app.
@@ -80,6 +120,54 @@ pub enum Event {
         session: String,
         running: bool,
     },
+    /// What an agent's server said of itself when it was started
+    /// (`initialize`): its version, and what it offers, as the protocol
+    /// names them.
+    Agent {
+        client: String,
+        #[serde(flatten)]
+        about: AgentAbout,
+    },
+    /// How a turn the agent took ended, before `Running` says it runs no
+    /// longer. An agent may end a turn that failed as it ends any other,
+    /// with only its words to tell.
+    Ended {
+        client: String,
+        session: String,
+        #[serde(flatten)]
+        end: TurnEnd,
+    },
+}
+
+/// What an agent's server says of itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAbout {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// What it offers: "image", "audio" and "embeddedContext" in a prompt;
+    /// "load", "resume", "close" and "list" of its sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<String>,
+    /// The ways it can be signed in to, by their ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sign_ins: Vec<String>,
+}
+
+/// How a turn ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEnd {
+    /// Why the agent stopped, as the protocol names it ("end_turn",
+    /// "refusal", "cancelled"); none where it gave no answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<String>,
+    /// The agent's error, where the turn ended with one after it took the
+    /// prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The last words the agent wrote in the turn: what it said since its
+    /// last tool call, its end at most; none where it said nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,6 +195,26 @@ pub struct AgentCommand {
     /// The same, that the session is busy: another of its processes has it,
     /// or a turn runs there.
     pub in_use: ErrorMark,
+    /// The oldest version of the agent's server that is driven, as its
+    /// `initialize` names itself: an older one, or one that names none, is
+    /// told nothing more, and its orders are `Unsupported`. None where any
+    /// will do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest: Option<String>,
+    /// How long the agent's process stays up after its last order, where
+    /// that is not the hello's `grace_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_ms: Option<u64>,
+    /// A file the helper keeps locked while the agent's process runs, for
+    /// an agent whose data folder only one process may work in. While
+    /// another process holds it, nothing is started and the agent's orders
+    /// are `Unsupported`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<PathBuf>,
+    /// The agent's server is known to speak protocol v1 alone: it is not
+    /// started once more just to be asked for v2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub v1: bool,
 }
 
 /// How one of an agent's own errors is told, as the protocol has no code for
@@ -135,6 +243,14 @@ pub enum AcpError {
     /// Nobody can tell whether the agent took it: its words may have left,
     /// and no answer came. It must not be sent again.
     Uncertain(String),
+    /// The agent's server is older than its command asks for: the version
+    /// it named itself by, or nothing where it named none. It was told
+    /// nothing after `initialize`.
+    Old(String),
+    /// The agent asks for a sign-in, by the protocol's own error for that
+    /// (`auth_required`, -32000) or its words; the agent's words. It took
+    /// nothing.
+    SignedOut(String),
 }
 
 /// A tool call the agent wants the person to allow or refuse.
@@ -148,6 +264,9 @@ pub struct PermissionAsk {
     /// The tool's input as the agent reports it, or null.
     pub input: Value,
     pub options: Vec<PermissionChoice>,
+    /// The tool call's id as the agent names it, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
 }
 
 /// One answer the agent offers.

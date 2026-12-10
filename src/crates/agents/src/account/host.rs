@@ -1,7 +1,7 @@
-//! What a reader asks of the host: its answers, HTTP requests and their
-//! failures, engines it starts, and web sign-ins.
-use super::{DatabaseFailure, Unread};
-use crate::{l10n::tr, Base, Os};
+//! What a reader asks of the host: its answers, HTTP requests (`http`),
+//! engines it starts, and web sign-ins.
+use super::{DatabaseFailure, HttpFailure, HttpRequest};
+use crate::{Base, Os};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -39,19 +39,6 @@ pub struct FileInfo {
     pub symlink: bool,
 }
 
-/// A request for a JSON document: GET, or POST with a JSON body.
-pub struct HttpRequest<'a> {
-    pub url: &'a str,
-    /// Headers that carry credentials, such as `Authorization` and `Cookie`.
-    /// The host marks them sensitive, so they never appear in logs or
-    /// diagnostics.
-    pub secrets: &'a [(&'a str, &'a str)],
-    pub headers: &'a [(&'a str, &'a str)],
-    /// Sent as JSON with POST; without one the request is a GET.
-    pub body: Option<&'a Value>,
-    pub timeout: Duration,
-}
-
 /// What starts a client's program as a JSON-lines engine.
 pub struct EngineStart<'a> {
     pub executable: &'a Path,
@@ -79,85 +66,6 @@ pub trait Engine {
     /// The start of what the engine wrote to stderr, at most `limit`
     /// characters; None when it wrote nothing.
     fn stderr_preview(&self, limit: usize) -> Option<String>;
-}
-
-/// Why a JSON request failed. Bodies and credentials never become diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpFailure {
-    /// A header value the HTTP layer refuses, such as one with control characters.
-    BadHeader,
-    /// No answer: offline, name lookup, TLS, a refused connection or the timeout.
-    Unreachable,
-    /// An answer with a status other than 2xx.
-    Status(u16),
-    /// 429: the service asks to slow down, for `retry_after` seconds when it
-    /// said how long.
-    Limited { retry_after: Option<u32> },
-    /// A browser check (Cloudflare's challenge) in place of the data: a
-    /// browser passes it, a plain request can't. It says nothing about the
-    /// sign-in sent with the request.
-    Challenged,
-    /// The body could not be read.
-    Unreadable,
-    /// The body exceeded `MAX_BODY`; `size` is how long it was, when it
-    /// could be counted to its end.
-    TooLarge { size: Option<u64> },
-    /// The body is not JSON.
-    NotJson,
-}
-/// Open's ProviderHTTP reads at most 16 MB of a body.
-pub const MAX_BODY: u64 = 16 * 1024 * 1024;
-impl HttpFailure {
-    /// The failure as Open's ProviderHTTP words it; the provider's section
-    /// already names whose reading it is. A reader words `Unreachable` and
-    /// `BadHeader` itself when it knows better what it asked.
-    pub fn message(self) -> String {
-        match self {
-            HttpFailure::BadHeader => tr!("The credential cannot be used in a request"),
-            HttpFailure::Unreachable => {
-                tr!("The quota service could not be reached")
-            }
-            HttpFailure::Status(401 | 403) => {
-                tr!("Existing sign-in expired or quota access is unavailable")
-            }
-            // Better than Open's bare status: a rate limit passes by itself.
-            HttpFailure::Status(429) | HttpFailure::Limited { .. } => {
-                tr!("The quota service is rate limiting requests; retrying later")
-            }
-            HttpFailure::Challenged => {
-                tr!("The quota service asked for a browser check; retrying later")
-            }
-            HttpFailure::Status(code) => {
-                tr!("Quota service returned HTTP {{code}}", code = code)
-            }
-            HttpFailure::Unreadable => tr!("The quota service's response could not be read"),
-            HttpFailure::TooLarge { .. } => {
-                tr!("The quota service's response exceeded the size limit")
-            }
-            HttpFailure::NotJson => tr!("The quota service returned an unsupported format"),
-        }
-    }
-    /// The failure as a reading's `Unread`, with `message` as its reason. No
-    /// answer, a server error, a rate limit or a browser check is transient;
-    /// everything else is a plain failure. What a 401 or 403 means is the
-    /// provider's to say, so it is never taken for a sign-out here.
-    pub fn unread(self) -> Unread {
-        self.unread_as(self.message())
-    }
-    /// `unread`, with the reader's own wording.
-    pub fn unread_as(self, reason: String) -> Unread {
-        match self {
-            HttpFailure::Unreachable
-            | HttpFailure::Unreadable
-            | HttpFailure::Challenged
-            | HttpFailure::Status(429 | 500..=599) => Unread::transient(reason),
-            HttpFailure::Limited { retry_after } => Unread::Transient {
-                reason,
-                retry_after: retry_after.map(|seconds| Duration::from_secs(seconds.into())),
-            },
-            _ => Unread::Failed(reason),
-        }
-    }
 }
 
 /// A quota the vendor shows only on its own site, read with a sign-in the
@@ -190,6 +98,18 @@ pub struct WebSession {
 /// A browser identity for a web session in tests. A real session carries the
 /// identity its sign-in window presented (the host's `web_sign_in`).
 pub const WEB_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+
+/// Why an account is read now, for a reader whose source must not be asked on
+/// a timer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Occasion {
+    /// The person asked: Refresh in the panel, the menu or Settings.
+    Asked,
+    /// Any other: the first since Agent HUD started, the interval, a turn that ended, a client's callback or a
+    /// changed setting.
+    #[default]
+    Schedule,
+}
 
 /// What an account reader may ask of the machine it runs on. Platform
 /// implements it once per operating system.
@@ -269,11 +189,26 @@ pub trait Host {
     /// Whether the user turned on a reading that needs their consent, by its
     /// setting key. Checked again during a reading, since it can change.
     fn consented(&self, setting: &str) -> bool;
+    /// Why this reading is made. A host that does not say is on its schedule.
+    fn occasion(&self) -> Occasion {
+        Occasion::Schedule
+    }
     /// How far the user lets Agent HUD go to read `agent`'s quota
     /// (`quota_reading::SETTING`). Checked again during a reading, since it
     /// can change; `Full`, as before the setting, unless the user chose.
     fn quota_reading(&self, _agent: &str) -> super::QuotaReading {
         super::QuotaReading::Full
+    }
+    /// How often the user lets `clock` read on its own (`pace::SETTING`):
+    /// a provider's id, or a way's clock (`pace::WAY_CLOCKS`). Checked again
+    /// during a reading, since it can change; its default unless chosen.
+    fn pace(&self, clock: &str) -> super::Pace {
+        super::pace::default(clock)
+    }
+    /// The way the user chose to read `provider`'s quota through
+    /// (`ways::SETTING`), by its id; none for the provider's own order.
+    fn quota_source(&self, _provider: &str) -> Option<String> {
+        None
     }
     /// A JSON document over HTTPS, at most `MAX_BODY` long.
     fn http_json(&self, request: &HttpRequest) -> Result<Value, HttpFailure>;
@@ -294,6 +229,11 @@ pub trait Host {
     /// An installed client's program, by name, from the places the client
     /// installs it on this OS.
     fn executable(&self, name: &str) -> Option<PathBuf>;
+    /// Every copy of it [`Host::executable`] could take, in the order it
+    /// would, for a reader that has to pass over one that is not the client.
+    fn executables(&self, name: &str) -> Vec<PathBuf> {
+        self.executable(name).into_iter().collect()
+    }
     /// Start a client's program as an engine. It fails when the reading is
     /// being stopped.
     fn start_engine(&self, start: &EngineStart) -> Result<Box<dyn Engine>, String>;

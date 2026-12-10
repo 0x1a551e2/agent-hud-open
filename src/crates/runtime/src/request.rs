@@ -148,12 +148,19 @@ impl Runtime {
             if method == "refresh" {
                 accounts.refresh();
             }
-            self.core.set_account_projection(accounts.projection());
+            let projection = accounts.projection();
+            agent_hud_platform::installs::set_signed_out(crate::routes::signed_out(&projection));
+            self.core.set_account_projection(projection);
             self.core.set_openrouter_prices(accounts.openrouter_prices());
         }
-        // Discovery checks installation/configuration only at startup or an explicit
-        // refresh. Routine snapshot polls do not repeatedly inspect PATH or credentials.
-        if method == "refresh" && self.discover_host {
+        // Discovery checks installation/configuration only at startup, at an
+        // explicit refresh, and once more when the shell's PATH was read and
+        // had changed (it is read off the launch path, after the first
+        // discovery). Routine snapshot polls do not repeatedly inspect PATH
+        // or credentials.
+        let reads = agent_hud_platform::installs::shell_path_reads();
+        let path_read = std::mem::replace(&mut self.path_reads, reads) != reads;
+        if (method == "refresh" || path_read) && self.discover_host {
             self.core
                 .set_provider_discovery(self.platform.discover_providers());
             self.core
@@ -184,16 +191,16 @@ impl Runtime {
         self.core.ingest_hook_events(events);
     }
 
-    fn decorate_snapshot(&self, mut result: Value, update_accounts: bool) -> Value {
+    pub(crate) fn decorate_snapshot(&mut self, mut result: Value, update_accounts: bool) -> Value {
+        // Another copy of the app may have changed them. One whose observer
+        // can't start has it started with the client hooks.
+        let _ = self.follow_routes();
         if result.get("schemaVersion").is_some() {
             let hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
             let desired = result["settings"]["clientHooks"].as_bool().unwrap_or(false);
             if let Some(connection) = result["connection"].as_object_mut() {
                 connection.insert("platformCapabilities".into(), self.platform.capabilities());
                 connection.insert("clientHooks".into(), hooks.status(desired));
-            }
-            if let Some(sessions) = result.get("sessions").and_then(Value::as_array) {
-                hooks.update_sessions(sessions);
             }
             if update_accounts {
                 if let Some(accounts) = &self.accounts {

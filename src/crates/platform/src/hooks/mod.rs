@@ -14,6 +14,7 @@ pub use clients::{launches_here, launches_on, os_name, system_name};
 mod completion;
 mod endpoint;
 mod entry;
+pub(crate) mod failures;
 #[cfg(test)]
 mod hand_over_tests;
 mod inbox;
@@ -39,6 +40,7 @@ mod transport;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod transport;
+pub use agent_hud_agents::hooks::{asks_again, setup_step};
 pub use agent_hud_agents::windows_hook_handler;
 use callback::wait_for_answer;
 
@@ -72,7 +74,6 @@ pub struct Hooks {
     deepseek: Option<crate::clients::deepseek::questions::Observer>,
     deepseek_plugin: Option<crate::deepseek_plugin::asks::Observer>,
     server: Option<transport::Server>,
-    desktop: Option<crate::clients::codex::desktop::CodexDesktopObserver>,
 }
 impl Hooks {
     /// Creates a disabled owner. Runtime owns this alongside its existing core.
@@ -97,7 +98,6 @@ impl Hooks {
             wake,
             waker,
             server: None,
-            desktop: None,
         })
     }
     /// Explicit live-host discovery; isolated with_sources runtimes never call this.
@@ -129,6 +129,11 @@ impl Hooks {
     /// changed.
     pub fn set_opted_in(&mut self, sources: Vec<String>) -> Result<(), String> {
         self.clients.set_opted_in(sources)
+    }
+    /// Brings one client's hooks up to this copy when the user asks, the
+    /// ones its client keeps until they are reviewed included.
+    pub fn update_client(&mut self, source: &str) -> Result<(), String> {
+        self.clients.update(source)
     }
     pub fn status(&self, desired: bool) -> serde_json::Value {
         self.clients.status(self.is_listening(), desired)
@@ -169,12 +174,39 @@ impl Hooks {
             Ok(())
         }
     }
+    /// Starts or stops what reads a client's requests through a route the
+    /// person turns on (`agents::access::route`), as the routes are now.
+    pub fn follow_routes(&mut self) -> Result<(), String> {
+        match self.is_listening() {
+            true => self.observe_antigravity(agent_hud_agents::access::Access::BUILT_IN),
+            false => Ok(()),
+        }
+    }
+    /// The observer reads and answers through the local service alone, so it
+    /// runs only while `access` opens both.
+    fn observe_antigravity(
+        &mut self,
+        access: agent_hud_agents::access::Access,
+    ) -> Result<(), String> {
+        use agent_hud_agents::{access::Use, antigravity};
+        let open = [Use::Requests, Use::LocalService].iter().all(|what| {
+            let agent = antigravity::AGENT.id;
+            access.closed_for_all(agent, *what).is_none()
+        });
+        if !open || !crate::clients::runs(&antigravity::LOCAL_SERVICE) {
+            self.antigravity.take();
+        } else if self.antigravity.is_none() {
+            self.antigravity = Some(crate::clients::antigravity::permissions::Observer::start(
+                self.requests.clone(),
+            )?);
+        }
+        Ok(())
+    }
     pub fn configure(&mut self, enabled: bool) -> Result<(), String> {
         if !enabled {
             self.antigravity.take();
             self.deepseek.take();
             self.deepseek_plugin.take();
-            self.desktop.take();
             self.server.take();
             return Ok(());
         }
@@ -182,7 +214,6 @@ impl Hooks {
             return Ok(());
         }
         self.server.take();
-        self.desktop.take();
         let server = transport::Server::start(
             &self.data,
             self.requests.clone(),
@@ -191,25 +222,9 @@ impl Hooks {
         )?;
         // Each client's native channel starts only where its descriptor
         // says it runs.
-        use crate::clients::{self, antigravity, codex, deepseek};
+        use crate::clients::{self, deepseek};
         use agent_hud_agents as agents;
-        let desktop = clients::runs(&agents::codex::DESKTOP)
-            .then(|| {
-                codex::desktop::CodexDesktopObserver::start(
-                    codex::data_directory()?,
-                    self.requests.clone(),
-                    self.wake.clone(),
-                )
-            })
-            .transpose()?;
-        let asks = agents::access::Access::BUILT_IN
-            .closed_for_all(agents::antigravity::AGENT.id, agents::access::Use::Requests)
-            .is_none();
-        if asks && clients::runs(&agents::antigravity::LOCAL_SERVICE) {
-            self.antigravity = Some(antigravity::permissions::Observer::start(
-                self.requests.clone(),
-            )?);
-        }
+        self.observe_antigravity(agents::access::Access::BUILT_IN)?;
         if clients::runs(&agents::deepseek::QUESTIONS) {
             self.deepseek = Some(deepseek::questions::Observer::start(
                 self.requests.clone(),
@@ -225,7 +240,6 @@ impl Hooks {
             )?);
         }
         self.server = Some(server);
-        self.desktop = desktop;
         Ok(())
     }
     pub fn is_listening(&self) -> bool {
@@ -273,11 +287,6 @@ impl Hooks {
     pub fn data_dir(&self) -> &Path {
         &self.data
     }
-    pub fn update_sessions(&self, sessions: &[serde_json::Value]) {
-        if let Some(observer) = &self.desktop {
-            observer.update_sessions(sessions);
-        }
-    }
     pub fn stop(&mut self) {
         let _ = self.configure(false);
     }
@@ -290,4 +299,40 @@ impl Drop for Hooks {
 
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use agent_hud_agents::access::Access;
+    use agent_hud_agents::antigravity::{routes, LOCAL_SERVICE};
+
+    /// The observer's own calls read the saved routes, none of which is on
+    /// in a test, so it looks for no language server.
+    #[test]
+    fn antigravitys_observer_runs_on_its_language_servers_route_alone() {
+        let data = tempfile::tempdir().unwrap();
+        let mut hooks = Hooks::start(
+            data.path().join("data"),
+            Requests::default(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let runs = crate::clients::runs(&LOCAL_SERVICE);
+        for (route, observes) in [
+            (None, false),
+            (Some(&routes::LANGUAGE_SERVER), runs),
+            (Some(&routes::AGY), false),
+            (Some(&routes::LANGUAGE_SERVER), runs),
+            (None, false),
+        ] {
+            hooks
+                .observe_antigravity(Access::with_route(route))
+                .unwrap();
+            assert_eq!(hooks.antigravity.is_some(), observes, "{route:?}");
+        }
+        // Not listening, it starts nothing whatever the routes are.
+        hooks.follow_routes().unwrap();
+        assert!(hooks.antigravity.is_none());
+    }
 }

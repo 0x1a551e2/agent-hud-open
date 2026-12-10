@@ -51,16 +51,46 @@ impl SessionStarts {
         let asked = Asked { by, agent: None };
         check_open(self.access, request.provider, Use::Starts, asked)?;
         let mut request = request;
+        // Where it runs, settled once: every later check reads it.
+        let desktop = self.runs_in_desktop(&request)?;
+        request.app = Some(if desktop {
+            StartApp::Desktop
+        } else {
+            StartApp::Cli
+        });
+        if request.permission.is_none() {
+            request.permission = self.default_level(request.provider);
+        }
+        if let Some(level) = request.permission.as_deref() {
+            if !self
+                .permission_levels(request.provider)
+                .iter()
+                .any(|offered| offered.id == level)
+            {
+                return Err(Failure::Unsupported(format!(
+                    "A new {} session here cannot start at permission level {level}",
+                    request.provider.as_str()
+                )));
+            }
+        }
         if request.provider == Provider::Codex
             && (request.model.is_some() || request.reasoning_effort.is_some())
-            && !self.model_at_start(Provider::Codex)
+            && !self.model_at_start_in(Provider::Codex, desktop)
         {
             return Err(Failure::Unsupported(
-                "Codex Desktop runs a new thread's first message in its own model and reasoning effort".into(),
+                "A new Codex thread runs its first message in the model and thinking level of the Codex that takes it from the queue".into(),
+            ));
+        }
+        if request.provider == Provider::Claude
+            && request.model.is_some()
+            && !self.model_at_start_in(Provider::Claude, desktop)
+        {
+            return Err(Failure::Unsupported(
+                "The Claude desktop app runs a session it takes in in its own model".into(),
             ));
         }
         if let Some(effort) = request.reasoning_effort.as_deref() {
-            if !self.effort_at_start(request.provider) {
+            if !self.effort_at_start_in(request.provider, desktop) {
                 return Err(Failure::Unsupported(format!(
                     "A new {} session cannot choose an independent reasoning effort",
                     request.provider.as_str()
@@ -98,12 +128,12 @@ impl SessionStarts {
                 .join(request.provider.as_str())
                 .join(&request.request_id)
         } else {
-            if !offer.folders.contains(&request.folder) {
-                return Err(Failure::Rejected(
-                    "Only an offered project folder may be selected".into(),
-                ));
-            }
-            self.project_folder(&request.folder)
+            let known = self
+                .offered_named(&request.folder, &offer.folders)
+                .ok_or_else(|| {
+                    Failure::Rejected("Only an offered project folder may be selected".into())
+                })?;
+            self.project_folder(&known)
                 .filter(|path| path.is_dir())
                 .ok_or_else(|| Failure::Unavailable("The offered folder no longer exists".into()))?
         };
@@ -130,6 +160,7 @@ impl SessionStarts {
             reason: Some("Creation attempt recorded; no client identity confirmed".into()),
             job_id: None,
             handoff_pending: false,
+            permission: None,
         };
         let intent = json!({"fingerprint":fingerprint,"receipt":receipt});
         {
@@ -158,13 +189,41 @@ impl SessionStarts {
         if independent {
             private_dir(&folder)?;
         }
+        // One engine alone chosen for the agent, which cannot start this:
+        // refused with the choice named, never started another way.
+        let refused = refused_by_choice(request.provider, request.model.is_some());
         let result = match request.provider {
-            Provider::Claude => self.start_claude(&folder, &request),
-            Provider::Codex => self.start_codex(&folder, &request, codex_project.as_deref()),
+            _ if refused.is_some() => Err(Failure::Unsupported(refused.unwrap())),
+            // Claude starts the way its brand says: a run of its command
+            // line, the first way that starts a session.
+            Provider::Claude => match start_way(request.provider, request.model.is_some()) {
+                Some(agent_hud_agents::brand::Means::Run) => self.start_claude(&folder, &request),
+                _ => Err(Failure::Unsupported(
+                    "Agent HUD has no way to start a Claude session here".into(),
+                )),
+            },
+            Provider::Codex => match start_way(request.provider, false) {
+                Some(_) => self.start_codex(&folder, &request, codex_project.as_ref()),
+                None => Err(Failure::Unsupported(
+                    "Agent HUD has no way to start a Codex session here".into(),
+                )),
+            },
             Provider::Antigravity => self.start_antigravity(&folder, &request),
-            Provider::DeepSeek => self.start_deepseek(&folder, &request),
+            Provider::DeepSeek => match start_way(request.provider, request.model.is_some()) {
+                Some(agent_hud_agents::brand::Means::Plugin) => {
+                    self.start_deepseek(&folder, &request)
+                }
+                _ => Err(Failure::Unsupported(
+                    "Agent HUD has no way to start a DeepSeek Harness session here".into(),
+                )),
+            },
             Provider::Pi => self.start_pi(&folder, &request),
             Provider::OpenCode => self.start_opencode(&folder, &request),
+            provider if self.kap_drives(provider).is_some() => {
+                let kap = self.kap_drives(provider).cloned();
+                let kap = kap.ok_or_else(|| Failure::Unavailable("Kimi Code".into()))?;
+                self.start_over_kap(&kap, &folder, &request)
+            }
             provider if provider.over_acp() => self.start_over_acp(&folder, &request),
             Provider::Cursor
             | Provider::Trae
@@ -177,7 +236,17 @@ impl SessionStarts {
             ))),
         };
         match result {
-            Ok(value) => receipt = value,
+            // The level it was started in, which the session's mode shows
+            // until a message changes it (`LocalClients::permission_mode`).
+            Ok(value) => {
+                receipt = StartReceipt {
+                    permission: value
+                        .permission
+                        .clone()
+                        .or_else(|| request.permission.clone()),
+                    ..value
+                }
+            }
             Err(error) => {
                 receipt.state =
                     if matches!(error, Failure::AcceptanceUncertain | Failure::TimedOut) {
@@ -210,4 +279,35 @@ pub(super) fn save_receipt(receipts: &Path, receipt: &StartReceipt) -> Result<()
     value["receipt"] =
         serde_json::to_value(receipt).map_err(|e| Failure::Protocol(e.to_string()))?;
     atomic_json(&key, &value)
+}
+
+/// Why a new session of `provider` is not started, where the person chose
+/// one engine alone for it and that engine cannot start it here; none
+/// otherwise. Whether its program is here is for the start itself to find.
+fn refused_by_choice(provider: Provider, model: bool) -> Option<String> {
+    let brand = agent_hud_agents::brand::by_id(provider.as_str())?;
+    let here = crate::brand::Here {
+        os: crate::brand::OS,
+        record: &[],
+        on: &crate::brand::switched_on,
+        known: &|_| true,
+        chosen: &crate::brand::chosen,
+    };
+    let pick = crate::brand::for_start(brand, &here, model, &|_, _| true);
+    (pick.chosen.is_some() && !pick.reason.went()).then(|| pick.told())
+}
+
+/// The way a new session of `provider` starts by its brand, among the ways
+/// that run on this system; whether its program is here is for the start
+/// itself to find. None for an agent with no brand yet, or no such way.
+fn start_way(provider: Provider, model: bool) -> Option<agent_hud_agents::brand::Means> {
+    let brand = agent_hud_agents::brand::by_id(provider.as_str())?;
+    let here = crate::brand::Here {
+        os: crate::brand::OS,
+        record: &[],
+        on: &crate::brand::switched_on,
+        known: &|_| true,
+        chosen: &crate::brand::chosen,
+    };
+    crate::brand::for_start(brand, &here, model, &|_, _| true).means()
 }

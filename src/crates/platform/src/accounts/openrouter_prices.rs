@@ -1,7 +1,7 @@
 //! Automatic model pricing sync from OpenRouter's public `/api/v1/models`
 //! catalog, with a local cache in `data_dir` so prices are ready at launch
 //! and kept when offline.
-use super::Shared;
+use super::{AccountContext, Shared};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::{
@@ -21,6 +21,31 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const RETRY_INTERVAL: Duration = Duration::from_secs(300);
 
 pub(super) type PriceMap = HashMap<String, [i128; 4]>;
+pub(super) type Store = Arc<Mutex<Arc<PriceMap>>>;
+
+pub(super) fn empty() -> Store {
+    Arc::new(Mutex::new(Arc::new(HashMap::new())))
+}
+
+pub(super) fn snapshot(store: &Store) -> Arc<PriceMap> {
+    Arc::clone(&store.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Loads any cached OpenRouter prices and starts the background refresh thread.
+pub(super) fn start(context: &AccountContext, shared: &Arc<Shared>, store: &Store) {
+    let cached = load(&context.data_dir);
+    if !cached.is_empty() {
+        *store.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(cached);
+    }
+    let http = context.http.clone();
+    let data_dir = context.data_dir.clone();
+    let prices = Arc::clone(store);
+    let shared = Arc::clone(shared);
+    let cancelled = Arc::clone(&context.cancelled);
+    let _ = std::thread::Builder::new()
+        .name("agenthud-openrouter-prices".into())
+        .spawn(move || run(http, data_dir, prices, shared, cancelled));
+}
 
 fn cache_path(data_dir: &Path) -> PathBuf {
     data_dir.join(FILE)
@@ -28,7 +53,7 @@ fn cache_path(data_dir: &Path) -> PathBuf {
 
 /// Loads the last saved OpenRouter prices from `data_dir`. Missing or invalid
 /// files leave the map empty without blocking startup.
-pub(super) fn load(data_dir: &Path) -> PriceMap {
+fn load(data_dir: &Path) -> PriceMap {
     let path = cache_path(data_dir);
     let Some(saved) = fs::metadata(&path)
         .ok()
@@ -81,24 +106,10 @@ fn save(data_dir: &Path, prices: &PriceMap) {
     }
 }
 
-/// Starts a background thread that refreshes OpenRouter prices at launch and
-/// periodically afterwards, exiting immediately when `AccountService` stops.
-pub(super) fn spawn(
-    http: Client,
-    data_dir: PathBuf,
-    prices: Arc<Mutex<PriceMap>>,
-    shared: Arc<Shared>,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
-) {
-    let _ = std::thread::Builder::new()
-        .name("agenthud-openrouter-prices".into())
-        .spawn(move || run(http, data_dir, prices, shared, cancelled));
-}
-
 fn run(
     http: Client,
     data_dir: PathBuf,
-    prices: Arc<Mutex<PriceMap>>,
+    prices: Store,
     shared: Arc<Shared>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -134,8 +145,10 @@ fn run(
                 save(&data_dir, &latest);
                 let changed = {
                     let mut current = prices.lock().unwrap_or_else(PoisonError::into_inner);
-                    let changed = *current != latest;
-                    *current = latest;
+                    let changed = **current != latest;
+                    if changed {
+                        *current = Arc::new(latest);
+                    }
                     changed
                 };
                 if changed {

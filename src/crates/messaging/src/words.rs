@@ -2,15 +2,25 @@
 //! the app's language.
 use super::journal::Party;
 use agent_hud_core::l10n::{fill, tr_in, Language};
-use agent_hud_platform::delivery::{acp, Basis, PromptForm, Provider, Use};
+use agent_hud_platform::delivery::{acp, PromptForm, Provider};
 use agent_hud_platform::repo::Commit;
 
+mod closed;
+pub use closed::*;
 mod delivery;
 pub use delivery::*;
 mod follow_up;
 pub use follow_up::*;
+mod kap;
+pub use kap::*;
+mod held;
+pub use held::*;
 mod models;
 pub use models::*;
+mod replies;
+pub use replies::*;
+mod starts;
+pub use starts::*;
 mod steer;
 pub use steer::*;
 
@@ -81,27 +91,13 @@ pub fn compose(
     if form == PromptForm::Own {
         return text.to_owned();
     }
-    let title = from
-        .title
-        .as_deref()
-        .map(|title| {
-            title
-                .chars()
-                .map(|c| match c {
-                    '\n' | '\r' => ' ',
-                    ']' => ')',
-                    '[' => '(',
-                    c => c,
-                })
-                .take(60)
-                .collect::<String>()
-        })
-        .filter(|title| !title.trim().is_empty())
-        .map(|title| format!(" · {}", title.trim()))
-        .unwrap_or_default();
+    // The sender's agent alone names it. Its session's title is not carried:
+    // a title is often the opening of the sender's own prompt, and a
+    // recipient that read it in this line took it for an instruction to
+    // itself (Windows test, 2026-12-06; owner, 2026-12-06).
+    let title = "";
     let tool = reply_tool(language, to_client);
     let sender = client(&from.client);
-    // The title last: it is the sender's text, and may hold braces.
     let label = match reply_to {
         None => tr_in(language, "[Agent HUD · from {{client}}{{title}} · {{id}}]"),
         Some(_) => tr_in(
@@ -158,7 +154,18 @@ pub fn compose(
 pub fn off(language: Language) -> String {
     tr_in(
         language,
-        "Agent messages are off; the user can turn them on in Settings → Agents.",
+        "Agent messages are off; the user can turn them on in Settings → Messages.",
+    )
+}
+/// Why another agent's message does not go to `client`: its own switch,
+/// or the earlier one for every agent, is off.
+pub fn agents_off(language: Language, client: &str) -> String {
+    fill(
+        &tr_in(
+            language,
+            "Messages from other agents to {{client}} are off; the user can turn them on in Settings → Messages.",
+        ),
+        &[("client", &client_name(client))],
     )
 }
 pub fn no_caller(language: Language) -> String {
@@ -246,40 +253,12 @@ pub fn client_off(language: Language, which: &str) -> String {
     fill(
         &tr_in(
             language,
-            "{{client}} is turned off in Agent HUD (Settings → Agents).",
+            "{{client}} is turned off in Agent HUD (Settings → Messages).",
         ),
         &[("client", &client(which))],
     )
-}
-/// Agent HUD has closed `what` for the client (`delivery::Access`). Only a
-/// rule that rests on the vendor's terms names them as the reason.
-pub fn closed(language: Language, basis: Basis, what: Use, which: &str) -> String {
-    let words = match (basis, what) {
-        (Basis::Terms, _) => tr_in(
-            language,
-            "Agent HUD has paused messages to {{client}} and its new sessions because of {{client}}'s terms.",
-        ),
-        (Basis::Unclear, Use::Wake) => tr_in(
-            language,
-            "{{client}}'s terms limit automated use, and its docs don't say whether other agents may wake a session this way. Agent HUD has turned this off for now. Messages still go in when a turn ends.",
-        ),
-        (Basis::Unclear, _) => tr_in(
-            language,
-            "{{client}}'s terms limit automated use, and its docs don't say whether other agents may start sessions this way. Agent HUD has turned this off for now.",
-        ),
-    };
-    fill(&words, &[("client", &client(which))])
 }
 /// The sender passed `require_reply`, and its own client takes no messages.
-pub fn no_reply_to(language: Language, which: &str) -> String {
-    fill(
-        &tr_in(
-            language,
-            "Nothing was sent: Agent HUD has paused messages to {{client}}, so a reply could not come back to you. Send it again without require_reply.",
-        ),
-        &[("client", &client(which))],
-    )
-}
 pub fn folder(language: Language, folder: &str, folders: &[String]) -> String {
     let list = if folders.is_empty() {
         "—".to_owned()
@@ -299,5 +278,33 @@ pub fn folder(language: Language, folder: &str, folders: &[String]) -> String {
 /// Harness has no command line that starts a session: Agent HUD's plugin in
 /// a running Harness does it.
 pub fn deepseek_cannot_start(language: Language) -> String {
-    tr_in(language, "Agent HUD cannot start a DeepSeek Harness session now: install Agent HUD's DeepSeek Harness plugin in Settings → Agents, and open DeepSeek Harness.")
+    tr_in(language, "Agent HUD cannot start a DeepSeek Harness session now: install Agent HUD's DeepSeek Harness plugin in Settings → Messages, and open DeepSeek Harness.")
+}
+
+/// `replaces` is not a list of message ids, or names too many.
+pub fn replaces_list(language: Language) -> String {
+    tr_in(
+        language,
+        "replaces takes a list of at most 20 message ids you sent to this session, so nothing was sent.",
+    )
+}
+/// `replaces` names a message that is not the caller's to this session.
+pub fn replaces_not_yours(language: Language, id: &str) -> String {
+    fill(
+        &tr_in(
+            language,
+            "replaces names {{id}}, which is not a message you sent to this session, so nothing was sent.",
+        ),
+        &[("id", &id)],
+    )
+}
+/// A message its sender replaced with a later one before it went in.
+pub fn replaced_by(language: Language, id: &str) -> String {
+    fill(
+        &tr_in(
+            language,
+            "Its sender replaced it with {{id}}, so it was not delivered.",
+        ),
+        &[("id", &id)],
+    )
 }

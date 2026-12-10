@@ -11,10 +11,13 @@ mod engines;
 #[cfg(test)]
 mod engines_tests;
 mod files;
+mod holder;
 mod junction;
 pub(crate) mod pipe;
 mod process;
+pub(crate) use holder::file_holder;
 mod secrets;
+mod shell_path;
 mod shims;
 mod shortcut;
 pub(crate) use crate::windows_session::spawn;
@@ -23,12 +26,13 @@ pub(crate) use apps::{
     is_main_window, launch_app, registered_bundle, start_program,
 };
 pub(crate) use engines::{
-    application_installed, claude_desktop_bases, discovered_executable, engine_candidates,
-    engine_executable, engine_path, executable_dirs,
+    application_installed, application_places, bundle_path, claude_desktop_bases,
+    discovered_executable, engine_executable, engine_path, engine_places, executable_dirs,
 };
 pub(crate) use process::{
     codex_cli_on_port, parent_processes, process_runs, process_stamp, process_start, terminal_io,
 };
+pub(crate) use shell_path::{same_path, shell_path};
 pub(crate) use shims::engine_command;
 /// No application bundles here: an MCP call is matched by its own parent.
 pub(crate) fn app_ancestors(_pid: u32) -> Vec<u32> {
@@ -40,6 +44,10 @@ pub(crate) const READS_PROCESS_ENVIRONMENT: bool = false;
 pub(crate) const MOVES_CLAUDE_JOBS: bool = false;
 /// Claude Desktop's Project thread links are unverified here.
 pub(crate) const OPENS_CLAUDE_PROJECTS: bool = false;
+#[cfg(any(test, feature = "fixtures"))]
+pub(crate) use files::stand_in_executable;
+#[cfg(test)]
+pub(crate) use files::stand_in_launcher;
 pub(crate) use files::{
     hook_configuration, hook_text, owned_by_user, owner_only, private_append, private_directory,
     private_file, read_stdin, small_file, user_transcript,
@@ -49,6 +57,17 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+/// `text` as this file system compares folder names: backslashes for
+/// separators, Windows' long-name prefix dropped, and no letter case.
+pub(crate) fn comparable_folder(text: &str) -> String {
+    let text = match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() > 2 && rest.as_bytes()[1] == b':' => rest,
+        _ => text,
+    };
+    text.trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_lowercase()
+}
 pub(crate) const VALIDATION: &str = "unverified";
 pub(crate) const PORTABLE_VALIDATION: &str = "unverified";
 /// The operating system whose facts the agents' descriptors give here.
@@ -105,7 +124,11 @@ pub(super) fn local_app(home: &Path, env: &Environment) -> PathBuf {
 /// the scheme goes to the lookup as the link wrote it.
 pub(crate) fn registered_url(url: &str) -> bool {
     url_scheme(url).is_some_and(apps::scheme_registered)
-        || (url == "dsh://open" && apps::registered_deepseek())
+        || (harness_link(url) && apps::registered_deepseek())
+}
+/// Harness's app link, bare or naming a session.
+fn harness_link(url: &str) -> bool {
+    url == "dsh://open" || url.starts_with("dsh://open?")
 }
 /// A link's scheme: the letters before its first colon, as RFC 3986 spells
 /// it. Anything else opens no app.
@@ -157,6 +180,10 @@ pub(crate) fn legacy_quota_database(_home: &Path) -> Option<PathBuf> {
 pub(crate) fn processes() -> Result<Vec<ProcessInfo>, String> {
     antigravity::processes()
 }
+/// This user's processes whose image file is one of `names` (lowercase).
+pub(crate) fn processes_named(names: &[&str]) -> Result<Vec<ProcessInfo>, String> {
+    antigravity::processes_named(names)
+}
 pub(crate) fn listening_ports(pid: u32) -> Result<Vec<u16>, String> {
     antigravity::listening_ports(pid)
 }
@@ -180,14 +207,36 @@ pub(crate) fn default_browser() -> Option<String> {
     None
 }
 
-pub(crate) fn open_session_url(url: &str) -> Result<(), String> {
-    // Harness's app link where no installer registered dsh://: Agent HUD
-    // finds Harness itself (`registered_url`).
-    if url == "dsh://open" && !apps::scheme_registered("dsh") {
-        return apps::open_deepseek()
-            .then_some(())
-            .ok_or_else(|| "The native client could not open this session".into());
+/// Harness's link, handed to the Harness app that has the session open:
+/// `host`, the process its plugin checked in from, when known. Two Harness
+/// apps can run at once (DeepSeek Harness and DSH NEXT, sharing one home),
+/// and `dsh://` names at most one of them.
+pub(crate) fn open_harness_url(url: &str, host: Option<u32>) -> Result<(), String> {
+    opened_harness(url, host).unwrap_or_else(|| open_link(url))
+}
+/// None when Harness's link is better opened as any other: it is not one,
+/// or the app `dsh://` names is the one to open, or none runs and it is
+/// registered.
+fn opened_harness(url: &str, host: Option<u32>) -> Option<Result<(), String>> {
+    if !harness_link(url) {
+        return None;
     }
+    let opened = apps::open_deepseek(url, host)?;
+    Some(
+        opened
+            .then_some(())
+            .ok_or_else(|| "The native client could not open this session".into()),
+    )
+}
+
+/// Harness's link goes to the Harness app in front (`open_harness_url`).
+pub(crate) fn open_session_url(url: &str) -> Result<(), String> {
+    open_harness_url(url, None)
+}
+
+/// Opens a link as Windows would, but for a session link whose scheme no
+/// installer registered, which goes to its app (`open_unregistered_link`).
+fn open_link(url: &str) -> Result<(), String> {
     // A Codex that runs already gets its link and may stay behind the window
     // in front; one that does not is started by the link itself.
     let codex_ran = url.starts_with("codex:") && app_running(apps::CODEX);
@@ -239,6 +288,25 @@ pub(crate) fn open_session_url(url: &str) -> Result<(), String> {
 /// Swift UserDefaults has no native source on this host.
 pub(crate) fn legacy_preferences() -> Option<serde_json::Value> {
     None
+}
+
+/// Whether Codex's server runs and none of Codex's tool servers does
+/// (`hud_tools::codex_tools_cut`). Only codex.exe and Agent HUD.exe are read.
+pub(crate) fn codex_tools_cut() -> bool {
+    let Ok(processes) = processes_named(&["codex.exe", "agent hud.exe"]) else {
+        return false;
+    };
+    let codex = processes.iter().any(|process| {
+        process
+            .executable
+            .to_ascii_lowercase()
+            .ends_with("codex.exe")
+            && process.command.contains("app-server")
+    });
+    let relay = processes.iter().any(|process| {
+        process.command.contains("--mcp") && process.command.contains("--client=codex")
+    });
+    codex && !relay
 }
 
 #[cfg(test)]

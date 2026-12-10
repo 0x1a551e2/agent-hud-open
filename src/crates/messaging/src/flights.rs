@@ -1,6 +1,7 @@
 //! The paper plane: one flight for each pass, and one back once an answer reads;
 //! one too for the person's own words from the clipboard window.
 use super::*;
+use held::HELD;
 use serde::Serialize;
 
 impl Messaging {
@@ -19,10 +20,7 @@ impl Messaging {
         let mut changed = false;
         let replies = self.journal.replies();
         for message in self.journal.messages_mut() {
-            if message.answered
-                || message.to.session_id.is_empty()
-                || matches!(message.state.as_str(), "refused" | "expired" | "uncertain")
-            {
+            if message.answered || message.to.session_id.is_empty() || message.stands_still() {
                 continue;
             }
             if now - message.sent_at_ms > 2 * 3_600_000 {
@@ -60,12 +58,9 @@ impl Messaging {
                 continue;
             }
             // Asked and not answered with a reply: Agent HUD follows up a
-            // minute after this turn ended (`follow_ups`).
-            if message.asked
-                && message.ended_at_ms.is_none()
-                && message.replied_by.is_none()
-                && !replies.contains(&message.id)
-            {
+            // minute after this turn ended (`follow_ups`), a reply sent with
+            // `require_reply` as well.
+            if message.asked && message.ended_at_ms.is_none() && message.replied_by.is_none() {
                 message.ended_at_ms = Some(ended_at(&found, live, now));
                 changed = true;
             }
@@ -127,6 +122,25 @@ pub struct Flight {
     pub arrives: bool,
     /// It was refused: it falls halfway and the sender is left puzzled.
     pub falls: bool,
+    /// The message waits for the person under this id (`held`): the plane
+    /// turns round beside its receiver, or comes from there, and flies to
+    /// the bubble, which counts the message once it lands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+}
+
+/// A message `from` did not take, on its way to the bubble as `id`.
+pub(crate) fn to_bubble(from: &Party, id: &str) -> Flight {
+    let bubble = Party {
+        client: HELD.into(),
+        session_id: String::new(),
+        title: None,
+    };
+    Flight {
+        held: Some(id.to_owned()),
+        // Around the notch the bubble is on the left.
+        ..flight(from, &bubble, false, false, false)
+    }
 }
 
 /// The person as a flight's sender: their own words from the clipboard
@@ -165,6 +179,7 @@ pub(crate) fn flight(
         from_left,
         arrives,
         falls,
+        held: None,
     }
 }
 

@@ -11,20 +11,23 @@
 use crate::service::fair::Fair;
 use crate::{activity, backend::Backend, extension::Delivery, tools::Published};
 use agent_hud_messaging::{
-    hand_over, Delivered, Host, Messaging, Pending, Places, Preferences, Step, Turns, QUERY_BUSY,
-    QUERY_WAIT_MS,
+    hand_over, Delivered, Host, Messaging, Pending, Places, Preferences, Step, Turns,
 };
 use agent_hud_runtime::delivery::{Handoffs, LocalClients, SessionStarts};
 use serde_json::Value;
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     path::PathBuf,
-    sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak},
+    sync::{
+        atomic::AtomicU64, mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak,
+    },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
 
+mod held;
 mod own;
+mod query;
 use own::own_delivery;
 
 const LOOK: Duration = Duration::from_secs(5);
@@ -55,6 +58,10 @@ pub(crate) struct AgentMessages {
     backend: Weak<Fair<Backend>>,
     published: Published,
     looks: Mutex<Option<(mpsc::Sender<()>, JoinHandle<()>)>>,
+    app: tauri::AppHandle,
+    /// What waits for the person as the HUD last heard it
+    /// (`Messaging::held_revision`).
+    held_heard: AtomicU64,
 }
 
 impl AgentMessages {
@@ -77,12 +84,13 @@ impl AgentMessages {
         let places = Places {
             codex_data: delivery.starts.codex_data.clone(),
             applications: delivery.starts.codex_applications(),
-            codex_command: delivery.starts.codex_executable.is_some(),
+            codex_command: delivery.starts.codex().is_some(),
         };
         let starts = SessionStarts::new(delivery.starts, delivery.start_receipts)
             .map_err(|error| error.to_string())?
             .with_deepseek_channel(delivery.clients.deepseek_channel())
-            .with_acp(delivery.clients.acp());
+            .with_acp(delivery.clients.acp())
+            .with_kap(delivery.clients.kap());
         let clients = delivery.clients.clone();
         let flights = app.clone();
         let messaging = Messaging::new(
@@ -92,7 +100,8 @@ impl AgentMessages {
             starts,
             delivery.follow,
             Arc::new(move |flight| activity::publish(&flights, "hud:flight", &flight)),
-        );
+        )
+        .keeping(delivery.exchanges);
         let owner = Arc::new(Self {
             messaging: Mutex::new(messaging),
             delivered: Condvar::new(),
@@ -102,6 +111,8 @@ impl AgentMessages {
             backend,
             published,
             looks: Mutex::new(None),
+            app: app.clone(),
+            held_heard: AtomicU64::new(0),
         });
         let (stop, stopped) = mpsc::channel::<()>();
         let looker = Arc::downgrade(&owner);
@@ -140,11 +151,36 @@ impl AgentMessages {
             query: &query,
             conversations: self.conversations.as_deref(),
         };
+        // A `get_replies` that asks to wait reads again each time a call
+        // ends (a reply kept is one) until something other than waiting
+        // comes, or its time is up.
+        if let Some(wait) = agent_hud_messaging::replies_wait(params) {
+            let until = Instant::now() + wait;
+            let mut messaging = self.lock();
+            loop {
+                let now = chrono::Utc::now().timestamp_millis();
+                let answer = messaging.call(params, &host, now)?;
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() || agent_hud_messaging::replies_settled(&answer) {
+                    return Ok(answer);
+                }
+                messaging = self
+                    .delivered
+                    .wait_timeout(messaging, left.min(Duration::from_secs(1)))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
         let now = chrono::Utc::now().timestamp_millis();
         let mut messaging = self.lock();
         loop {
             match messaging.begin(params, &host, now) {
-                Step::Answer(answer) => return answer,
+                Step::Answer(answer) => {
+                    // A reply kept for its sender ends a wait for it.
+                    self.delivered.notify_all();
+                    self.tell_held(&mut messaging, &host);
+                    return answer;
+                }
                 Step::Wait => {
                     messaging = self
                         .delivered
@@ -154,8 +190,10 @@ impl AgentMessages {
                 Step::Deliver(pending) => {
                     drop(messaging);
                     let delivered = deliver(&pending, now);
-                    let answer = self.lock().finish(*pending, delivered);
+                    let mut messaging = self.lock();
+                    let answer = messaging.finish(*pending, delivered);
                     self.delivered.notify_all();
+                    self.tell_held(&mut messaging, &host);
                     return answer;
                 }
             }
@@ -191,6 +229,7 @@ impl AgentMessages {
 
     /// The 5-second look: the host's own senders' receipts and moves, and
     /// the messages that still wait for something while the group is on.
+    /// While it is off, only those that wait for the person.
     /// While a call holds the messages (a slow send, say), this round is
     /// skipped rather than waited for; the next comes 5 seconds later.
     fn look(self: &Arc<Self>) {
@@ -204,15 +243,15 @@ impl AgentMessages {
         let Ok(snapshot) = self.snapshot() else {
             return;
         };
-        if !Preferences::read(&snapshot["settings"]).enabled {
-            return;
-        }
+        let on = Preferences::read(&snapshot["settings"]).enabled;
         let mut messaging = match self.messaging.try_lock() {
             Ok(messaging) => messaging,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return,
         };
-        if !messaging.waiting() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let waits = messaging.waiting() || messaging.rejoining(now);
+        if !(messaging.holding() || on && waits) {
             return;
         }
         let query = self.query_until(Some(Instant::now() + LOOK_WAIT));
@@ -221,8 +260,8 @@ impl AgentMessages {
             query: &query,
             conversations: self.conversations.as_deref(),
         };
-        let now = chrono::Utc::now().timestamp_millis();
         let planned = messaging.plan_maintenance(&host, now);
+        self.tell_held(&mut messaging, &host);
         drop(messaging);
         if planned.is_empty() {
             return;
@@ -231,50 +270,8 @@ impl AgentMessages {
         hand_over(planned, now, deliver, move |pending, delivered| {
             let _ = owner.lock().finish(pending, delivered);
             owner.delivered.notify_all();
+            let _ = owner.held(None);
         });
-    }
-
-    /// What the last pass published: never behind a pass under way.
-    fn snapshot(&self) -> Result<Arc<Value>, String> {
-        if self.backend.strong_count() == 0 {
-            return Err("The application is stopping".into());
-        }
-        self.published
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| "Application data is loading".into())
-    }
-
-    fn query(&self) -> impl Fn(&str, Value) -> Result<Value, String> {
-        self.query_until(None)
-    }
-
-    /// The app's queries (`session_detail` pages), each under the
-    /// application's lock only while it runs. A query that names its
-    /// `QUERY_WAIT_MS` waits for that lock only that long, and answers
-    /// `QUERY_BUSY` when a collection pass still holds it; one that names
-    /// none waits until `deadline`, or as long as it takes without one.
-    fn query_until(
-        &self,
-        deadline: Option<Instant>,
-    ) -> impl Fn(&str, Value) -> Result<Value, String> {
-        let backend = self.backend.clone();
-        move |method, mut params| {
-            let wait = params
-                .as_object_mut()
-                .and_then(|params| params.remove(QUERY_WAIT_MS))
-                .map(|wait| Duration::from_millis(wait.as_u64().unwrap_or(0)))
-                .or_else(|| {
-                    deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
-                });
-            let backend = backend.upgrade().ok_or("The application is stopping")?;
-            let mut backend = match wait {
-                Some(wait) => backend.lock_within(wait).ok_or(QUERY_BUSY)?,
-                None => backend.lock().unwrap_or_else(PoisonError::into_inner),
-            };
-            backend.runtime.local_query(method, params)
-        }
     }
 
     pub(crate) fn stop(&self) {

@@ -6,16 +6,17 @@ impl Messaging {
         &mut self,
         client: &str,
         folder: &str,
+        permission: Option<&str>,
         text: &str,
         surface: &Surface,
         host: &Host<'_>,
         now: i64,
     ) -> Result<Value> {
         let language = language(host.snapshot);
-        if !USER_CLIENTS.contains(&client) {
+        if !offers(client) {
             return Ok(refused(&words::other_client(language)));
         }
-        if let Some(reason) = self.user_client_off(client, host.snapshot, language) {
+        if let Some(reason) = self.user_client_off(client, Use::Starts, host.snapshot, language) {
             return Ok(refused(&reason));
         }
         let provider = provider(client);
@@ -29,23 +30,27 @@ impl Messaging {
                 words::cannot_start(language, client)
             }));
         };
+        let known = self.starts.offered_named(folder, &offer.folders);
         let offered = if folder.is_empty() {
             offer.without_folder
         } else {
-            offer.folders.iter().any(|known| known == folder)
+            known.is_some()
         };
         if !offered {
             return Ok(refused(&words::folder(language, folder, &offer.folders)));
         }
+        let folder = known.unwrap_or_else(|| folder.to_owned());
         let receipt = self.starts.start_as(
             StartRequest {
                 provider,
                 request_id: uuid::Uuid::new_v4().to_string(),
                 text: text.to_owned(),
-                folder: folder.to_owned(),
+                folder,
                 title: Some(title_of(text)),
                 model: None,
                 reasoning_effort: None,
+                app: None,
+                permission: permission.map(str::to_owned),
             },
             &offers,
             By::Here,

@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/art/workbench.zh-CN.png" alt="浏览器窗口里的 Agent HUD 页面，地址是这台电脑自己。左边是电脑上的会话，按项目分组，每条前面是各自 agent 的标志，其中两条标着「1 个请求」。中间是一段 Claude Code 的对话，回复框上方有一张请求运行结账测试的卡片，带「拒绝」与「允许」两个按钮。右边是「任务」页签，七步完成了四步，旁边是「改动」与「文件」。左下角是每个 agent 的额度或余额。" width="838"><br>
+  <img src="docs/art/workbench.zh-CN.png" alt="浏览器窗口里的 Agent HUD 页面，地址是这台电脑自己。左边是电脑上的会话，按项目分组，每条前面是各自 agent 的标志，由另一个会话发起的会话列在它下面，其中两条标着「1 个请求」。中间是一段 Claude Code 的对话，有一张请求运行结账测试的卡片，带「拒绝」与「允许」；回复框下方可以选模型、思考程度和权限。右边是「时间线」：会话的各轮在一条线上，与其他 agent 的往来消息从线上分出去，叠在一起的分支显示为 +2。左下角是各个 agent 的额度或余额。" width="838"><br>
   <sub>所有 agent 的会话在同一页，由你自己的电脑提供 · 示例数据</sub>
 </p>
 
@@ -57,7 +57,7 @@ npx @agenthud/install                            # Mac、Windows 或 Linux，用
 **需要做决定时，不必停下脚步。** 在 iPhone 上查看进展、阅读回复、继续对话。agent 遇到只有你能决定的事，就在手机上回答。
 
 <p align="center">
-  <img src="docs/art/phone.zh-CN.png" alt="iPhone 上的 Agent HUD。首页：当天的小结，说 Claude 的每周额度已用 79%，下面是一条等待批准的请求。会话页：今天的 Token 与会话。展开的 iPhone Duo 上的统计页。" width="838">
+  <img src="docs/art/phone.zh-CN.png" alt="iPhone 上的 Agent HUD。首页：Claude 的每周额度和一条等待批准的请求。会话页：今天的 Token，会话按项目分组，由另一个会话发起的会话列在它下面。单个会话的页面，有「对话」「时间线」「任务」「改动」等标签，对话里是那条请求。" width="838">
 </p>
 
 ## 在手腕上
@@ -93,8 +93,15 @@ npx @agenthud/install                            # Mac、Windows 或 Linux，用
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Claude&nbsp;Code** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **Codex** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| **Antigravity** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **Antigravity** | ✓ | ✓ | 需开启 | 需开启 | 需开启 | 应用 | 需开启 |
 | **DeepSeek&nbsp;Harness** | 余额 | ✓ | ✓ | ✓ | ✓ | 窗口 | ✓ |
+
+**已知问题：Antigravity。** 上表中标为「需开启」的功能默认关闭。Agent HUD 有两种方式可以与 Antigravity 配合，需要你在「设置 → 智能体 → Antigravity → 连接方式」中手动开启其中一种。开启前会说明风险，由你决定是否使用。
+
+- **Antigravity 的命令行工具 `agy`（推荐）。** [Google 的条款](https://antigravity.google/terms)允许这种方式。目前支持新建会话、列出模型，以及在你刷新时读取额度；已有会话的批准、提问、回复和互发消息暂不支持。`agy` 有一个已知问题：从 1.5.17 起，新启动的 `agy` 可能会接管另一个 `agy` 正在运行的对话（[antigravity-cli#1884](https://github.com/google-antigravity/antigravity-cli/issues/1884)），干扰正在进行的工作并消耗额度，有时消耗很多。我们在 1.5.18 和 1.5.21 上复现了这个问题，没有找到从外部预防的办法，因此建议只在没有其他 Antigravity CLI 会话运行时使用。
+- **Antigravity 的本地 language server。** 支持上表中所有「需开启」的功能，包括桌面 App 中的对话。Google 支持人员表示，第三方应用[绝不应调用这个内部接口](https://github.com/google-antigravity/antigravity-cli/issues/2053#issuecomment-7276575602)；Google 的条款只允许使用受支持的接口，并说明违反条款可能会被暂停 Antigravity 的使用权限，可以申诉。我们推荐改用 `agy`。
+
+无论开启哪种方式或都不开启，「回到会话」都只能打开 Antigravity 或会话所在的文件夹，不能定位到具体对话；Agent HUD 也不会读取 Antigravity 保存的登录信息。两种方式都不开启时，会话、Token、实时状态以及来自 CLI 状态栏的额度仍可使用；Windows 上装不了状态栏，需要开启其中一种方式才能看到额度。详情见[我们向 Google 提的问题](https://github.com/google-antigravity/antigravity-cli/issues/2053)和 [#214](https://github.com/jazzenchen/agent-hud-open/issues/214)。
 
 <details>
 <summary><strong>其余 23 款 agent，以及每一款支持什么</strong></summary>
@@ -104,7 +111,7 @@ npx @agenthud/install                            # Mac、Windows 或 Linux，用
 | **Claude&nbsp;Code** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **Codex** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **DeepSeek&nbsp;Harness** | ✓ | 余额 | ✓ | ✓ | ✓ | ✓ | 窗口 | ✓ | ✓ |
-| **Antigravity** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **Antigravity** | ✓ | ✓ | ✓ | 需开启 | 需开启 | 需开启 | 应用 | ✓ | 需开启 |
 | **Cursor** | ✓ | ✓ | ✓ |  |  | ✓ | ✓ |  | 受限 |
 | **Grok&nbsp;CLI** | ✓ | ✓ | ✓ |  |  | ✓ |  |  |  |
 | **Grok&nbsp;Bot** | ✓ | ✓ | ✓ |  |  | ✓ | ✓ |  |  |
@@ -112,7 +119,7 @@ npx @agenthud/install                            # Mac、Windows 或 Linux，用
 | **OpenCode** | ✓ | ✓ |  |  |  | ✓ | ✓ |  | ✓ |
 | **Kilo&nbsp;Code** | ✓ |  |  |  |  | ✓ | ✓ |  |  |
 | **MiMo&nbsp;Code** | ✓ |  |  |  |  | ✓ | ✓ |  |  |
-| **Kimi** | ✓ | ✓ | ✓ |  |  | ✓ |  |  | 受限 |
+| **Kimi** | ✓ | ✓ | ✓ |  |  | ✓ |  |  | ✓ |
 | **Pi** | ✓ | ✓ | ✓ |  |  | ✓ | ✓ |  | ✓ |
 | **Oh&nbsp;My&nbsp;Pi** | ✓ |  | ✓ |  |  | ✓ | ✓ |  |  |
 | **OpenClaw** | ✓ |  |  |  |  |  |  |  |  |
@@ -130,6 +137,8 @@ npx @agenthud/install                            # Mac、Windows 或 Linux，用
 | **Goose** | ✓ |  |  |  |  |  |  |  |  |
 
 互发消息标着**受限**的，消息只在这一轮结束时送到：空闲的会话收不到，要等你在那里再发起一轮。
+
+**Kimi**：只要 Kimi Code 应用或 `kimi web` 开着，空闲的 Kimi Code 会话会立即收到消息，其他 agent 也能新开 Kimi Code 会话。这项默认开启；不想要的话，在设置 → 智能体 → Kimi Code 中关闭 Kimi Code 的 KAP 服务。Agent HUD 用的是 [Kimi 为其他 agent 提供的 KAP 协议](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/other-agents.html)，不会自己启动 Kimi Code。关闭后或 Kimi Code 没打开时，消息仍在会话的一轮结束时送到。
 
 另外还读取 **GLM Coding Plan**、**OpenCode Go**、**MiniMax** 与 **火山方舟** 的套餐额度。Qoder 包括 Qoder CN 与 QoderWork，TRAE 包括 TRAE CN，Devin 包括 CLI 与 Devin Desktop。Codex CLI 的批准需先在 Codex 中信任回调（Codex 桌面版不需要），DeepSeek Harness 的批准和提问需先安装 Agent HUD 插件（设置 → 智能体插件），Copilot 的批准与额度分别在设置中打开。Qoder、WorkBuddy 与 TRAE 的额度需先在 Agent HUD 自己的窗口里登录厂商网站。TRAE 不提供 Token，只显示会话；打开它的全局 Hooks 后才会运行 Agent HUD 的回调。Qoder 只在使用你自己密钥的模型、或设置了 `QODER_EXPOSE_TOKEN_USAGE` 时记录 Token，逐轮明细也随之才有。一键回到终端窗格需要 iTerm2；Cursor 能回到云端 agent 的对话，本地对话只能打开它的文件夹。DeepSeek Harness 的一键回到只把桌面版的窗口带到前面（macOS 与 Windows），还回不到具体会话；Windows 上的链接已带上会话，等 Harness 支持后就能直接打开。[互发消息](https://agenthud.app/docs/zh/mcp/messaging/)标为「受限」的 agent 只在自己的一轮结束时收消息，空闲时收不到，也不能被新开会话；只有交互式的 Qoder CLI 会话空闲时也收得到。OpenCode 2、Qoder CN 与 QoderWork 只收不发。Factory Droid 的额度需要 Factory API Key，Devin 的额度来自其 CLI 的本机缓存。Cursor 的 Token 需要 Cursor 3.27 或更新版本。Grok Bot 的 Bot 运行在 Cursor 的服务器上，由服务器给出每个 Bot 每天的 Token；已合并到 SuperGrok 的账户没有这项数据，只显示会话。Cursor 与 Grok Bot 登录同一账户时，Grok Bot 的周额度也从这些服务器读取；否则读取 Bot 自己的缓存，而 Bot 只在使用时刷新它。已合并到 SuperGrok 的账户由 Cursor 和 Grok Bot 共用一个周额度，Cursor 一栏按 Cursor 自己的显示读取它。
 

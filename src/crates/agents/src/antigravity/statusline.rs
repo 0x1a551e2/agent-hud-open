@@ -1,8 +1,8 @@
 //! Official agy status-line reports identify the signed-in account and its
 //! quota buckets. Only these account facts cross the callback storage boundary.
+use super::buckets;
 use crate::account::{account_id, legacy_account, status, Reading};
 use crate::l10n::tr;
-use crate::naming::window_names::Period;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -30,6 +30,7 @@ pub fn sanitize(payload: &Value, observed_at: &str) -> Option<Value> {
         };
         let reset = bucket["reset_time"]
             .as_str()
+            .filter(|value| super::quotas::is_reset(value))
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok());
         quota.insert(
             id.clone(),
@@ -63,51 +64,23 @@ fn parse_at(report: &Value, now: DateTime<Utc>) -> Option<Reading> {
     }));
     let mut groups = BTreeSet::new();
     for (key, bucket) in report["quota"].as_object()? {
-        let (group, duration, families) = match key.as_str() {
-            "gemini-weekly" => ("Gemini", Some(604800), Some(json!(["gemini"]))),
-            "gemini-5h" => ("Gemini", Some(18000), Some(json!(["gemini"]))),
-            "3p-weekly" => ("3rd-party", Some(604800), Some(json!(["claude", "gpt"]))),
-            "3p-5h" => ("3rd-party", Some(18000), Some(json!(["claude", "gpt"]))),
-            _ => (key.as_str(), None, None),
-        };
-        groups.insert(group);
+        let spec = buckets::classify(key, None, None);
+        groups.insert(spec.pool);
         let used = (1.0 - bucket["remaining_fraction"].as_f64()?) * 100.0;
-        let period = Period::from_seconds(duration.map(f64::from));
-        let name = period.as_ref().map_or_else(
-            || group.to_owned(),
-            |period| format!("{group} · {}", period.short_name()),
-        );
-        let short = period.as_ref().map_or_else(
-            || group.to_owned(),
-            |period| format!("{group} {}", period.after_word()),
-        );
         let reset = bucket["reset_time"].as_str();
         let expired = reset
             .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
             .is_some_and(|reset| reset <= now);
         let mut quota = json!({
             "id":format!("{id}:{key}"),"windowKey":format!("antigravity:{key}"),"vendor":"antigravity","source":"antigravity_cli","accountId":account,
-            "account":email,"name":name,"shortLabel":short,"usedPercent":used,
+            "account":email,"name":spec.name(),"usedPercent":used,
             "status":if stale || expired {"stale"}else{status(used)},
-            "resetAt":reset,"windowDurationSeconds":duration,"observedAt":observed_at,
+            "resetAt":reset,"observedAt":observed_at,
         });
-        if let Some(families) = families {
-            quota["modelFamilies"] = families;
-        }
+        spec.apply(&mut quota);
         reading.quotas.push(quota);
     }
-    for quota in &mut reading.quotas {
-        // An unknown bucket does not establish which models it covers.
-        let all = groups.len() == 1 && !quota["modelFamilies"].is_null();
-        quota["allModels"] = json!(all);
-        // Its calls are logged by model, which picks the pool.
-        quota["consumerSource"] = json!("antigravity");
-        if all {
-            if let Some(period) = Period::from_seconds(quota["windowDurationSeconds"].as_f64()) {
-                quota["shortLabel"] = json!(period.short_name());
-            }
-        }
-    }
+    buckets::finish(&mut reading.quotas, groups.into_iter());
     if reading.quotas.is_empty() {
         reading.notice = Some(tr!(
             "Antigravity CLI identified the account but reports no quota percentage."
@@ -202,6 +175,17 @@ mod tests {
         .unwrap();
         assert!(empty.quotas.is_empty());
         assert!(empty.notice.is_some());
+    }
+
+    #[test]
+    fn a_window_not_in_use_has_no_reset_and_is_not_stale() {
+        let mut payload = payload();
+        payload["quota"]["3p-5h"] =
+            json!({"remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"});
+        let report = sanitize(&payload, "2026-10-23T08:00:00Z").unwrap();
+        let reading = parse_at(&report, now()).unwrap();
+        assert!(reading.quotas[0]["resetAt"].is_null());
+        assert_eq!(reading.quotas[0]["status"], "normal");
     }
 
     #[test]

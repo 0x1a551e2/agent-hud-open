@@ -206,7 +206,7 @@ struct Catalog {
 #[derive(Default)]
 struct Overrides {
     routes: HashMap<String, RoutePrices>,
-    openrouter: HashMap<String, [i128; 4]>,
+    openrouter: overrides::OpenRouterIndex,
     user: UserPrices,
 }
 

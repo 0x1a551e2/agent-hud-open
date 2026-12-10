@@ -1,6 +1,6 @@
 //! The folders each client offers to start in: the latest ten of its own
 //! sessions' projects, Codex Desktop projects on Windows, Harness workspaces,
-//! and a task with no project.
+//! the folders the person keeps for starts, and a task with no project.
 use super::*;
 
 /// The clients Agent HUD starts sessions in (`Abilities::starts`), in the
@@ -11,7 +11,44 @@ pub(in crate::delivery) fn started() -> impl Iterator<Item = Provider> {
         .filter(|provider| provider.abilities().starts != crate::delivery::Starts::Nobody)
 }
 
+/// Why a folder the person keeps for starts is not offered to a client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptRefusal {
+    /// The folder is gone.
+    Missing,
+    /// Claude Code has not trusted it: it starts only in a folder it trusts.
+    Untrusted,
+}
+
 impl SessionStarts {
+    /// Why `folder`, one the person keeps for starts (`kept`), is not
+    /// offered to `provider`; None when it is not one of them, or nothing
+    /// here keeps it out.
+    pub fn kept_refusal(
+        &self,
+        provider: Provider,
+        kept: &[String],
+        folder: &str,
+    ) -> Option<KeptRefusal> {
+        let parts = |folder: &str| {
+            self.project_folder(folder)
+                .map(|folder| folder.components().collect::<PathBuf>())
+        };
+        let folder = parts(folder)?;
+        if !kept
+            .iter()
+            .any(|kept| parts(kept).as_ref() == Some(&folder))
+        {
+            return None;
+        }
+        if !folder.is_dir() {
+            Some(KeptRefusal::Missing)
+        } else if !self.accepts(provider, &folder) {
+            Some(KeptRefusal::Untrusted)
+        } else {
+            None
+        }
+    }
     pub fn update_offers(&mut self, sessions: &[Value]) -> Vec<StartOffer> {
         let offers = self.offers_for(sessions);
         self.offers = offers.clone();
@@ -26,6 +63,13 @@ impl SessionStarts {
     /// starts of for them. `offers_for` does not say, and gives what an agent
     /// may start.
     pub fn offers_by(&self, sessions: &[Value], by: By) -> Vec<StartOffer> {
+        self.offers_kept(sessions, by, &[])
+    }
+    /// `offers_by`, with the folders the person keeps for starts (`kept`, as
+    /// Settings holds them) offered too, however long since a session ran in
+    /// one: each that exists, after the client's own, where the client would
+    /// start in it (Claude Code's workspace trust). Only the person adds to them; agents only choose among them.
+    pub fn offers_kept(&self, sessions: &[Value], by: By, kept: &[String]) -> Vec<StartOffer> {
         let asked = Asked { by, agent: None };
         let mut rows = sessions
             .iter()
@@ -44,13 +88,14 @@ impl SessionStarts {
                 continue;
             }
             // Each only where it is installed: Antigravity's app alone will
-            // do; Pi and OpenCode need their command line.
+            // do while its language server is open, else its command line is
+            // needed, as Pi's and OpenCode's are.
             let offered = match provider {
                 Provider::DeepSeek => self.starts_deepseek(),
-                Provider::Antigravity => {
-                    self.executable(provider).is_some() || self.desktop(provider)
-                }
+                Provider::Antigravity if !self.antigravity_service() => self.agy().is_ok(),
+                Provider::Antigravity => self.agy_program().is_some() || self.desktop(provider),
                 Provider::Pi | Provider::OpenCode => self.command(provider).is_some(),
+                _ if self.kap_drives(provider).is_some() => self.starts_over_kap(provider),
                 _ if provider.over_acp() => self.starts_over_acp(provider),
                 Provider::Codex => self.can_start_codex(),
                 _ => self.executable(provider).is_some(),
@@ -85,19 +130,53 @@ impl SessionStarts {
                     }
                 }
             }
+            // Each as the folder's own parts, so `D:/work` and `D:\work`, or a
+            // trailing `/`, are one folder.
+            let kept = kept
+                .iter()
+                .filter_map(|folder| self.project_folder(folder))
+                .map(|folder| folder.components().collect::<PathBuf>());
+            for folder in kept {
+                let written = self.written(&folder);
+                if folder.is_dir()
+                    && !folders.contains(&written)
+                    && trust.is_none_or(|settings| super::trust::trusts(settings, &folder))
+                {
+                    folders.push(written);
+                }
+            }
             // Each client also offers a task with no project, in a folder of
             // its own under the task folder. Claude Code starts only in a
             // folder it trusts, so that start trusts the task folder first.
+            let app = if self.desktop(provider)
+                && (provider != Provider::Antigravity || !self.agy_starts())
+            {
+                StartApp::Desktop
+            } else {
+                StartApp::Cli
+            };
+            let apps = self.start_apps(provider);
+            let default = self.default_level(provider);
+            let permissions = self
+                .permission_levels(provider)
+                .into_iter()
+                .map(|level| OfferedLevel {
+                    default: default.as_deref() == Some(level.id.as_str()),
+                    never_asks: level.never_asks,
+                    id: level.id,
+                    name: level.name,
+                })
+                .collect();
             offers.push(StartOffer {
                 provider,
-                app: if self.desktop(provider) {
-                    "desktop"
-                } else {
-                    "cli"
-                }
-                .into(),
+                app: app.as_str().into(),
                 folders,
                 without_folder: true,
+                apps: apps
+                    .into_iter()
+                    .map(|app| app.as_str().to_owned())
+                    .collect(),
+                permissions,
             });
         }
         offers
@@ -150,6 +229,32 @@ impl SessionStarts {
             .and_then(Path::parent)
             .map(Path::to_path_buf);
         Some(project.unwrap_or(expanded))
+    }
+    /// The offered spelling of `folder`, when `folders` names that folder.
+    /// A client spells a folder its own way: the real path behind a directory
+    /// junction (the common Windows mirror layout) or a symbolic link, another
+    /// letter case, or a trailing separator, while the client being started
+    /// only knows the folders it has worked in. None when no offer names it.
+    pub fn offered_named(&self, folder: &str, folders: &[String]) -> Option<String> {
+        if folder.is_empty() {
+            return None;
+        }
+        if let Some(known) = folders.iter().find(|known| known.as_str() == folder) {
+            return Some(known.clone());
+        }
+        let wanted = self.folder_key(folder)?;
+        folders
+            .iter()
+            .find(|known| self.folder_key(known).as_deref() == Some(wanted.as_str()))
+            .cloned()
+    }
+    /// How this host tells two spellings of one folder apart: its path with
+    /// every link followed (a directory junction, a symbolic link), as the
+    /// file system itself compares folder names.
+    fn folder_key(&self, folder: &str) -> Option<String> {
+        let path = self.project_folder(folder)?;
+        let path = path.canonicalize().unwrap_or(path);
+        Some(crate::os::comparable_folder(&path.to_string_lossy()))
     }
     pub(super) fn written(&self, path: &Path) -> String {
         if path == self.config.home {

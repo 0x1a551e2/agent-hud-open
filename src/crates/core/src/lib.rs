@@ -13,6 +13,7 @@ use std::{
 };
 
 mod accounts;
+mod agent_routes;
 mod billing_metrics;
 mod client_spends;
 mod client_switches;
@@ -135,6 +136,7 @@ pub struct AgentHudCore {
     client_discovery: Vec<ProviderDiscovery>,
     /// What each client can do with Agent HUD, by client id (platform's).
     client_features: HashMap<String, Vec<String>>,
+    closed_features: HashMap<String, Vec<(&'static str, agent_hud_agents::access::Why)>>,
     reads: ingestion::Reads,
     usage_projection: Option<UsageProjection>,
     accounts: AccountProjection,
@@ -180,7 +182,23 @@ impl AgentHudCore {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or(Value::Null);
-        let mut settings = json!({"quotaDisplay":"consumed","codexHomes":[],"claudeHomes":[],"antigravityCliSettings":[],"appearance":"system","appearanceFollowsScreen":false,"language":"system","clientHooks":false,"optInApprovals":[],"readCopilotQuota":false,"quotaReading":{},"approvalWaitMinutes":10,"launchAtLogin":true,"animations":true,"hudVisible":true,"showMenuBarIcon":true,"hudTools":false,"claudeAnswers":true,"agentMessages":false,"agentMessagesAsUser":false,"agentMessagesReplies":"whenNeeded","agentMessagesSteerOnOwn":false,"agentMessagesLimit":10,"claudeMessages":true,"deepseekMessages":true,"liveStatus":true,"answerInHud":true,"answerOn":[],"answerOff":[],"autoApprove":false,"autoApproveOn":[],"autoApproveOff":[],"relayReading":[],"customPrices":{},"relayMultipliers":{},"localKinds":{},"guide":null});
+        let mut settings = json!({"quotaDisplay":"consumed","codexHomes":[],"claudeHomes":[],"antigravityCliSettings":[],"appearance":"system","appearanceFollowsScreen":false,"language":"system","clientHooks":false,"optInApprovals":[],"readCopilotQuota":false,"quotaReading":{},"agentRoutes":{},"programPaths":{},"applicationPaths":{},"approvalWaitMinutes":10,"launchAtLogin":true,"animations":true,"hudVisible":true,"showMenuBarIcon":true,"hudTools":false,"claudeAnswers":true,"agentMessages":false,"agentMessagesAsUser":false,"agentMessagesReplies":"whenNeeded","agentMessagesSteer":"whenAsked","agentMessagesLimit":10,"agentStartFolders":[],"claudeMessages":true,"deepseekMessages":true,"liveStatus":true,"answerInHud":true,"answerOn":[],"answerOff":[],"autoApprove":false,"autoApproveOn":[],"autoApproveOff":[],"relayReading":[],"customPrices":{},"relayMultipliers":{},"localKinds":{},"guide":null});
+        settings[agent_hud_agents::grok::account::CONSENT] = json!(false);
+        // The way each provider's quota is read through, and whether its
+        // accounts show apart or as one (agents `ways`, `together`).
+        settings["quotaSource"] = json!({});
+        settings["quotaAccounts"] = json!({});
+        // How often each clock reads on its own (agents `pace`).
+        settings[agent_hud_agents::account::pace::SETTING] = json!({});
+        // The ways a vendor does not allow other programs, which the
+        // person turned on (agents `brand::SWITCHES`).
+        settings[agent_hud_agents::brand::SWITCHES] = json!({});
+        settings[agent_hud_agents::brand::ENGINES] = json!({});
+        // The earlier switch for messages between agents, as it stood
+        // when each brand got its own rule (agents `brand::agents`).
+        settings[snapshot::apis::SETTING] = json!({});
+        let earlier = agent_hud_agents::brand::agents::EARLIER;
+        settings[earlier] = Value::Null;
         if let Some(values) = stored["settings"].as_object() {
             for (key, value) in values {
                 if settings.get(key).is_some() {
@@ -194,10 +212,33 @@ impl AgentHudCore {
             {
                 settings["agentMessagesReplies"] = json!("always");
             }
+            // "Let agents decide when to steer" turned on, before steering
+            // had three choices.
+            if values.get("agentMessagesSteer").is_none()
+                && values.get("agentMessagesSteerOnOwn") == Some(&Value::Bool(true))
+            {
+                settings["agentMessagesSteer"] = json!("onOwn");
+            }
         }
+        // Antigravity's language server, where an earlier build had its
+        // route on: its switch starts on, as the person chose then.
+        let switches = agent_hud_agents::brand::SWITCHES;
+        let service = agent_hud_agents::antigravity::brand::LANGUAGE_SERVER.id;
+        if settings[switches].get(service).is_none()
+            && agent_hud_agents::access::route::had_language_server(&settings["agentRoutes"])
+        {
+            settings[switches][service] = json!(true);
+        }
+        // Messages between agents are on for everyone after the update: the
+        // earlier switch for every agent, off by default before 0.7.5, no
+        // longer keeps them closed (owner, 2026-12-07). A brand's own switch
+        // the person turns off still does.
+        settings[earlier] = Value::Null;
+        agent_routes::engine_settings(&mut settings);
         if !guide::valid(&settings["guide"]) {
             settings["guide"] = guide::unseen(stored.is_null());
         }
+        client_switches::always_on(&mut settings);
         let enabled = serde_json::from_value(stored["providers"].clone()).unwrap_or_default();
         let opened = database::open(&app_data);
         let (database, mut logs, session_map, last_synced_at_ms, storage_issue) = match opened {
@@ -261,6 +302,7 @@ impl AgentHudCore {
             discovery: Vec::new(),
             client_discovery: Vec::new(),
             client_features: HashMap::new(),
+            closed_features: HashMap::new(),
             reads: Default::default(),
             usage_projection: None,
             accounts: AccountProjection::default(),
