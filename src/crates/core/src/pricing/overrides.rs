@@ -64,7 +64,7 @@ fn write_overrides<R>(write: impl FnOnce(&mut Overrides) -> R) -> R {
     write(&mut state)
 }
 
-/// The overrides of one test, so tests running side by side keep their own.
+// The overrides of one test, so tests running side by side keep their own.
 #[cfg(test)]
 thread_local! {
     static TEST_STATE: std::cell::RefCell<Overrides> = Default::default();
