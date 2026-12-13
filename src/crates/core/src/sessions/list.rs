@@ -141,12 +141,7 @@ impl AgentHudCore {
                     && if let Some(parent) = parent {
                         log.live.parent_id.as_deref() == Some(parent)
                     } else {
-                        !roots
-                            || log
-                                .live
-                                .parent_id
-                                .as_deref()
-                                .is_none_or(|id| !ids.contains(&(log.source.as_str(), id)))
+                        !roots || (!log.live.is_subagent && log.live.parent_id.is_none())
                     }
             });
         let mut extras = if parent.is_none() && self.hook_events.revision() != 0 {

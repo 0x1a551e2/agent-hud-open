@@ -9,11 +9,11 @@ use std::path::Path;
 
 mod annotations;
 mod marks;
-mod metadata;
+pub(crate) mod metadata;
 
 use annotations::annotation;
 use marks::Marks;
-use metadata::trajectory_metadata;
+use metadata::{parent_id, subagent_caption, trajectory_metadata};
 
 const PAGE: i64 = 500;
 
@@ -103,18 +103,11 @@ fn read_page(
     } else {
         Default::default()
     };
-    if caption.is_none() && meta.parent_id.is_some() {
-        caption = meta.role.clone().or_else(|| {
-            meta.agent_name
-                .as_deref()
-                .filter(|n| !n.is_empty())
-                .map(|n| format!("Subagent · {n}"))
-        });
+    let raw_parent = parent_id(&meta, &raw);
+    if caption.is_none() && raw_parent.is_some() {
+        caption = subagent_caption(&meta);
     }
-    let parent = meta
-        .parent_id
-        .as_deref()
-        .map(|p| format!("antigravity:{p}"));
+    let parent = raw_parent.map(|p| format!("antigravity:{p}"));
     let fallback = {
         format!(
             "{} · {}",

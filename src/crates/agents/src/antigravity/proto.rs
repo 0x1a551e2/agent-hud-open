@@ -32,6 +32,8 @@ pub struct TrajectoryMetadata {
     pub cwd: Option<String>,
     pub parent_id: Option<String>,
     pub root_id: Option<String>,
+    pub workflow_parent_id: Option<String>,
+    pub workflow_label: Option<String>,
     pub agent_name: Option<String>,
     pub role: Option<String>,
     pub created_at: Option<i64>,
@@ -180,6 +182,26 @@ fn file_uri_to_path(raw: Option<String>) -> Option<String> {
     }
 }
 
+fn read_workflow_origin(bytes: &[u8], meta: &mut TrajectoryMetadata) {
+    let _ = fields(bytes, |w| {
+        if w.number == 1 {
+            let _ = fields(w.bytes()?, |s| {
+                match s.number {
+                    1 if meta.workflow_parent_id.is_none() => {
+                        meta.workflow_parent_id = s.string()?.filter(|v| !v.is_empty());
+                    }
+                    4 if meta.workflow_label.is_none() => {
+                        meta.workflow_label = s.string()?.filter(|v| !v.trim().is_empty());
+                    }
+                    _ => (),
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    });
+}
+
 pub fn metadata(bytes: &[u8]) -> Option<TrajectoryMetadata> {
     let mut meta = TrajectoryMetadata::default();
     let mut time = Timestamp::default();
@@ -224,6 +246,7 @@ pub fn metadata(bytes: &[u8]) -> Option<TrajectoryMetadata> {
                     Ok(())
                 });
             }
+            12 => read_workflow_origin(f.bytes()?, &mut meta),
             _ => (),
         }
         Ok(())
@@ -235,6 +258,8 @@ pub fn metadata(bytes: &[u8]) -> Option<TrajectoryMetadata> {
     (meta.cwd.is_some()
         || meta.parent_id.is_some()
         || meta.root_id.is_some()
+        || meta.workflow_parent_id.is_some()
+        || meta.workflow_label.is_some()
         || meta.agent_name.is_some()
         || meta.role.is_some()
         || meta.created_at.is_some())

@@ -207,3 +207,110 @@ fn annotation_titles_decode_escaped_utf8_and_skip_other_title_words() {
         Some("你好 世界")
     );
 }
+
+fn attach_metadata(db: &Connection, blob: &[u8]) {
+    db.execute_batch("CREATE TABLE trajectory_metadata_blob(data BLOB);").unwrap();
+    db.execute("INSERT INTO trajectory_metadata_blob VALUES(?1)", [blob]).unwrap();
+}
+
+fn workflow_meta(created_sec: u64, root_id: &str, caller_id: &str, label: &str) -> Vec<u8> {
+    let inner = [bytes(1, caller_id.as_bytes()), bytes(4, label.as_bytes())].concat();
+    [
+        bytes(2, &number(1, created_sec)),
+        bytes(4, &bytes(1, b"cluster_worker")),
+        bytes(6, root_id.as_bytes()),
+        bytes(12, &bytes(1, &inner)),
+    ]
+    .concat()
+}
+
+#[test]
+fn workflow_subagent_metadata_links_parent_and_human_root_stays_top_level() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("antigravity");
+    fs::create_dir_all(root.join("conversations")).unwrap();
+    let now_sec = (chrono::Utc::now().timestamp() - 60) as u64;
+
+    let parent_db = conversation(&root.join("conversations/root-1.db"), 1..2);
+    let human_meta = [bytes(2, &number(1, now_sec)), bytes(6, b"root-1")].concat();
+    attach_metadata(&parent_db, &human_meta);
+
+    let child_db = conversation(&root.join("conversations/wf-1.db"), 1..2);
+    let meta = workflow_meta(now_sec + 5, "root-1", "root-1", "cluster_01-worker");
+    attach_metadata(&child_db, &meta);
+
+    let mut core = AgentHudCore::new(
+        vec![SourceRoot {
+            path: root,
+            provider: "antigravity",
+        }],
+        temp.path().join("hud"),
+    );
+    for _ in 0..20 {
+        core.request("snapshot", json!({})).unwrap();
+        if core.reads.pending.is_empty() {
+            break;
+        }
+    }
+    assert!(core.reads.pending.is_empty());
+
+    let roots = core.request("sessions", json!({"scope": "all"})).unwrap();
+    let root_ids = roots["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(root_ids, vec!["antigravity:root-1"]);
+
+    let children = core
+        .request("sessions", json!({"scope": "all", "parentId": "antigravity:root-1"}))
+        .unwrap();
+    let items = children["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "antigravity:wf-1");
+    assert_eq!(items[0]["title"], "cluster_01-worker");
+    assert_eq!(items[0]["parentId"], "antigravity:root-1");
+}
+
+#[test]
+fn transcript_reads_sibling_metadata_before_database_finishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("antigravity");
+    fs::create_dir_all(root.join("conversations")).unwrap();
+    let now = chrono::Utc::now();
+    let now_sec = (now.timestamp() - 60) as u64;
+
+    let child_db = conversation(&root.join("conversations/wf-2.db"), 1..2);
+    let meta = workflow_meta(now_sec, "root-2", "root-2", "wf-worker");
+    attach_metadata(&child_db, &meta);
+
+    let logs_dir = root.join("brain/wf-2/.system_generated/logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    let at = now.to_rfc3339();
+    let u = json!({"step_index":0,"type":"USER_INPUT","created_at":at,"content":"Worker"});
+    let p = json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":at,"status":"DONE"});
+    fs::write(logs_dir.join("transcript.jsonl"), format!("{u}\n{p}\n")).unwrap();
+
+    let mut core = AgentHudCore::new(
+        vec![SourceRoot {
+            path: root,
+            provider: "antigravity",
+        }],
+        temp.path().join("hud"),
+    );
+    // One pass reads transcript.jsonl immediately while wf-2.db is still at stage 0.
+    core.request("snapshot", json!({})).unwrap();
+
+    let roots = core.request("sessions", json!({"scope": "all"})).unwrap();
+    assert!(roots["items"].as_array().unwrap().is_empty());
+
+    let all = core
+        .request("sessions", json!({"scope": "all", "rootsOnly": false}))
+        .unwrap();
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "antigravity:wf-2");
+    assert_eq!(items[0]["parentId"], "antigravity:root-2");
+    assert_eq!(items[0]["title"], "wf-worker");
+}

@@ -54,6 +54,7 @@ impl AgentHudCore {
         path: &Path,
         log: &mut Log,
     ) -> Result<Option<PathBuf>, String> {
+        crate::clients::antigravity::metadata::enrich_transcript(path, log);
         if log.source == "grok-cli" && log.model == "Unknown" {
             if let Some(db) = &self.database {
                 if let Ok(models) = source_batches::grok_models(db, &log.id) {
