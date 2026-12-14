@@ -1856,5 +1856,6 @@
   "Agent HUD can't put words into a Codex turn in progress, so nothing was sent: it can only be steered or stopped in the program that has the session open. Send it with delivery queue to have it go in once that turn ends.": "Agent HUD 没法往正在进行的 Codex 一轮里插话，所以没有发出：只能在开着这个会话的程序里插话或停止。改用 delivery queue 发送，等这一轮结束后就会进去。",
   "replaces takes a list of at most 20 message ids you sent to this session, so nothing was sent.": "replaces 只接受一个列表，最多 20 个你发给这个会话的消息 id，所以没有发送。",
   "replaces names {{id}}, which is not a message you sent to this session, so nothing was sent.": "replaces 里的 {{id}} 不是你发给这个会话的消息，所以没有发送。",
-  "Its sender replaced it with {{id}}, so it was not delivered.": "发送方已用 {{id}} 替换了它，所以没有送达。"
+  "Its sender replaced it with {{id}}, so it was not delivered.": "发送方已用 {{id}} 替换了它，所以没有送达。",
+  "Tokens per turn": "每轮全部 Token"
 }

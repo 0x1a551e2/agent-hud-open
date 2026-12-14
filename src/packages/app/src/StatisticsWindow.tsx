@@ -1,21 +1,42 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type SetStateAction,
+} from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { Toaster } from "sonner";
 import { Tabs, TabsList, TabsTrigger } from "@agent-hud/ui/components/tabs";
 import { TooltipProvider } from "@agent-hud/ui/components/tooltip";
-import type { NativeMethod, Session, Snapshot } from "@agent-hud/protocol";
+import type {
+  NativeMethod,
+  Session,
+  Snapshot,
+  StatisticsTokenKind,
+} from "@agent-hud/protocol";
 import { useFormat, useT } from "@agent-hud/ui/format-context";
 import { LoadingState } from "./LoadingState";
 import { ViewErrorBoundary } from "./ViewErrorBoundary";
+import { readJSON, storageKeys } from "./lib/storage-keys";
 import { useOverlayScrollbars } from "./lib/use-overlay-scrollbars";
-import { themeFor } from "./statistics/StatsTheme";
+import { freshKinds, kinds, themeFor } from "./statistics/StatsTheme";
 import { PagePlaceholder } from "./statistics/dashboard/Placeholder";
 import { WindowCaption } from "./window-caption/WindowCaption";
 
 // Statistics does not need the shader/bot renderer, nor the settings panes.
 const Statistics = lazy(() => import("./Statistics"));
 const SessionStatistics = lazy(() => import("./SessionStatistics"));
+
+function savedKinds(): StatisticsTokenKind[] {
+  const saved = readJSON(storageKeys.statisticsTokenKinds);
+  if (!Array.isArray(saved)) return freshKinds;
+  const valid = kinds.filter((kind) => saved.includes(kind));
+  return valid.length > 0 ? valid : freshKinds;
+}
 
 /** The Statistics window: its Tokens and Sessions tabs, and the tab or
  * session the host asks it to show. */
@@ -45,6 +66,24 @@ export function StatisticsWindow({
   const t = useT();
   const { language } = useFormat();
   const [statisticsTab, setStatisticsTab] = useState("tokens");
+  const [selectedKinds, setSelectedKindsState] =
+    useState<StatisticsTokenKind[]>(savedKinds);
+  const setSelectedKinds = useCallback(
+    (next: SetStateAction<StatisticsTokenKind[]>) => {
+      setSelectedKindsState((previous) => {
+        const resolved = typeof next === "function" ? next(previous) : next;
+        try {
+          localStorage.setItem(
+            storageKeys.statisticsTokenKinds,
+            JSON.stringify(resolved),
+          );
+        } catch {}
+        return resolved;
+      });
+    },
+    [],
+  );
+  const includeCacheRead = selectedKinds.includes("cacheRead");
   const [windowRoot, setWindowRoot] = useState<HTMLDivElement | null>(null);
   useOverlayScrollbars(windowRoot);
   const [selectedSession, setSelectedSession] = useState<Session | null>(null);
@@ -156,6 +195,8 @@ export function StatisticsWindow({
                   light={ink === "light"}
                   action={act}
                   active={windowActive && statisticsTab === "tokens"}
+                  selectedKinds={selectedKinds}
+                  setKinds={setSelectedKinds}
                   onSelectSession={(session) => {
                     setSelectedSession(session);
                     setStatisticsTab("sessions");
@@ -173,6 +214,7 @@ export function StatisticsWindow({
                   light={ink === "light"}
                   action={act}
                   active={windowActive && statisticsTab === "sessions"}
+                  includeCacheRead={includeCacheRead}
                   initialSessionId={selectedSession?.id ?? null}
                   onClearSelection={() => setSelectedSession(null)}
                 />

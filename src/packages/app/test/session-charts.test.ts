@@ -9,6 +9,7 @@ import {
   stackTurn,
   stackTurnBars,
   turnTicks,
+  turnTokens,
 } from "../src/lib/session-charts.ts";
 import { lastMessageTime, sessionWhere } from "../src/lib/sessions.ts";
 
@@ -101,6 +102,43 @@ test("a turn of the page stacks Core's own part and its sub-agents' part, never 
     bar.parts.map((part) => `${part.kind}${part.subagent ? "*" : ""}`),
     ["cacheWrite", "input", "output", "input*", "reasoning*", "output*"],
   );
+});
+
+test("a turn can include cache reads for both own and sub-agent parts", () => {
+  const own = {
+    input: 20,
+    output: 50,
+    cacheRead: 2_000,
+    cacheWrite: 1_000,
+    reasoning: 0,
+    total: 3_070,
+  };
+  const subagents = {
+    input: 50,
+    output: 5,
+    cacheRead: 700,
+    cacheWrite: 0,
+    reasoning: 3,
+    total: 758,
+  };
+  const bar = stackTurn(own, subagents, false, true);
+  assert.equal(bar.total, 3_828);
+  assert.deepEqual(
+    bar.parts.map((part) => `${part.kind}${part.subagent ? "*" : ""}`),
+    [
+      "cacheRead",
+      "cacheWrite",
+      "input",
+      "output",
+      "cacheRead*",
+      "input*",
+      "reasoning*",
+      "output*",
+    ],
+  );
+  const sample = { input: 20, output: 50, newTokens: 1_070, total: 3_070 };
+  assert.equal(turnTokens(sample, false), 1_070);
+  assert.equal(turnTokens(sample, true), 3_070);
 });
 
 test("the context line breaks at each compaction and skips turns without a context", () => {

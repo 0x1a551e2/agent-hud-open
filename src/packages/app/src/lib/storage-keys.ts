@@ -10,6 +10,7 @@ export const storageKeys = {
   quotaHistoryFilter: "agenthud.quota-history-filter",
   planValueFilter: "agenthud.plan-value-filter",
   statisticsRange: "agenthud.statistics-range",
+  statisticsTokenKinds: "agenthud.statistics-token-kinds",
   hudConfig: "agenthud.hud-config.v3",
   hudConfigV2: "agenthud.hud-config.v2",
   hudConfigV1: "agenthud.hud-config",

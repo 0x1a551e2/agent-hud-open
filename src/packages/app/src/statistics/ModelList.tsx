@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { ChevronRight, ChevronUp } from "lucide-react";
 import type { StatisticsModel } from "@agent-hud/protocol";
 import { share } from "@agent-hud/ui/format";
 import { useFormat, useT } from "@agent-hud/ui/format-context";
@@ -6,6 +8,7 @@ import {
   integer,
   modelColor,
   number,
+  plain,
   row,
   truncate,
   type StatsTheme,
@@ -92,8 +95,8 @@ export function ModelBar({
   );
 }
 
-/** The top three models, and the rest as one quiet line with their tokens
- * together; each name and figure is in the line's tooltip. */
+/** The top three models, and the rest as an expandable line with their tokens
+ * together; clicking expands every model inline. */
 export function ModelList({
   models,
   total,
@@ -104,32 +107,60 @@ export function ModelList({
   theme: StatsTheme;
 }) {
   const t = useT();
+  const [expanded, setExpanded] = useState(false);
   const rest = models.slice(3);
   const restTokens = rest.reduce((sum, model) => sum + model.selectedTokens, 0);
+  const visible = expanded ? models : models.slice(0, 3);
   return (
     <div style={{ display: "grid", gap: 5, minWidth: 0, flex: 1 }}>
       <ModelBar models={models} total={total} theme={theme} />
-      {models.slice(0, 3).map((model) => (
+      {visible.map((model) => (
         <ModelLine key={model.id} model={model} total={total} theme={theme} />
       ))}
       {rest.length > 0 && (
-        <div
-          style={{ ...row, fontSize: 11, color: theme.secondary }}
-          title={rest
-            .map((model) => `${model.name} · ${compact(model.selectedTokens)}`)
-            .join("\n")}
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((open) => !open)}
+          style={{
+            ...plain,
+            ...row,
+            width: "100%",
+            fontSize: 11,
+            color: theme.secondary,
+          }}
+          title={
+            expanded
+              ? undefined
+              : rest
+                  .map(
+                    (model) =>
+                      `${model.name} · ${compact(model.selectedTokens)}`,
+                  )
+                  .join("\n")
+          }
         >
-          <Swatch color="transparent" />
+          {expanded ? (
+            <ChevronUp size={10} style={{ width: 7, flexShrink: 0 }} />
+          ) : (
+            <ChevronRight size={10} style={{ width: 7, flexShrink: 0 }} />
+          )}
           <span style={truncate}>
-            {t("{{count}} more models", { count: rest.length })}
+            {expanded
+              ? t("Show less")
+              : t("{{count}} more models", { count: rest.length })}
           </span>
-          <span style={{ marginLeft: "auto", ...number }}>
-            {compact(restTokens)}
-          </span>
-          <span style={{ width: 34, textAlign: "right", ...number }}>
-            {total > 0 ? share(restTokens, total) : "—"}
-          </span>
-        </div>
+          {!expanded && (
+            <>
+              <span style={{ marginLeft: "auto", ...number }}>
+                {compact(restTokens)}
+              </span>
+              <span style={{ width: 34, textAlign: "right", ...number }}>
+                {total > 0 ? share(restTokens, total) : "—"}
+              </span>
+            </>
+          )}
+        </button>
       )}
     </div>
   );

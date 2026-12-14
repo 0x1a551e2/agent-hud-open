@@ -3,9 +3,10 @@ import { Layers, RotateCw } from "lucide-react";
 import {
   largestPositions,
   niceScale,
-  stackTurn,
+  turnBar,
   turnTicks,
-  type StackedBar,
+  turnValue,
+  type TurnMeasure,
 } from "../lib/session-charts";
 import { moneyShort, type Language } from "@agent-hud/ui/format";
 import {
@@ -20,8 +21,9 @@ import { labelReveal } from "./SessionMotion";
 import { compact, numeric, type Entry, type Theme } from "./SessionTheme";
 import { useFormat, useT } from "@agent-hud/ui/format-context";
 
-/** What the session page's turn chart measures: the new tokens of each turn, or what its calls would cost at list prices. */
-export type Measure = "tokens" | "cost";
+/** What the session page's turn chart measures: tokens or list price. */
+export type Measure = TurnMeasure;
+export { turnBar, turnValue };
 
 /** A value on the turn chart: tokens as "48k", money as "$1.20". */
 function measureText(value: number, measure: Measure, language: Language) {
@@ -30,34 +32,11 @@ function measureText(value: number, measure: Measure, language: Language) {
     : compact(value);
 }
 
-/** A turn's value in the chart's measure: what it added, or its list price. */
-export function turnValue(entry: Entry, measure: Measure): number {
-  if (measure === "cost") return entry.listCost ?? 0;
-  return entry.newTokens ?? entry.input + entry.output;
-}
-
-/** A turn as a stacked bar: Core's own part and its sub-agents' (the page's parser fallback has neither). */
-export function turnBar(entry: Entry): StackedBar {
-  return stackTurn(
-    entry.own ?? { input: entry.input, output: entry.output },
-    entry.subagents,
-    Boolean(entry.compacted),
-  );
-}
-
-/**
- * The session page's turns, one bar each (the phone's `SessionBarsChart`):
- * new tokens stacked by kind with the sub-agents' part faded, or the list
- * price; on a round scale. The three largest turns carry their value on the
- * chart, a layers mark sits above a turn sub-agents helped and an amber
- * arrow above one whose cache had expired, a compaction is an amber dashed
- * line before its turn. No turn is marked as running: the page shows no
- * session state (owner, 2026-10-26).
- * Pointing shows `hover`; a click picks the turn.
- */
+/** One stacked bar per turn (tokens or list price), with hover and click. */
 export function TurnBarsChart({
   entries,
   measure,
+  includeCacheRead = false,
   selected,
   onSelect,
   hover,
@@ -66,6 +45,7 @@ export function TurnBarsChart({
 }: {
   entries: Entry[];
   measure: Measure;
+  includeCacheRead?: boolean;
   selected: string | null;
   onSelect: (entry: Entry) => void;
   hover: (entry: Entry) => ReactNode;
@@ -80,7 +60,9 @@ export function TurnBarsChart({
   const headroom = 30;
   const plot = Math.max(0, width - axis);
   const height = total - labels;
-  const values = entries.map((entry) => turnValue(entry, measure));
+  const values = entries.map((entry) =>
+    turnValue(entry, measure, includeCacheRead),
+  );
   const scale = niceScale(Math.max(0, ...values));
   const yScale = (height - headroom) / scale.top;
   const slot = entries.length > 0 ? plot / entries.length : plot;
@@ -103,7 +85,7 @@ export function TurnBarsChart({
             total: values[index],
             compacted: Boolean(entry.compacted),
           }
-        : turnBar(entry);
+        : turnBar(entry, includeCacheRead);
     let rects: ReactNode[];
     let top: number;
     if (measure === "cost") {
@@ -148,7 +130,10 @@ export function TurnBarsChart({
     );
   });
   const marks = entries.map((entry, index) => {
-    const helped = (entry.subagentNew ?? 0) > 0 || Boolean(entry.subagentParts);
+    const sub = includeCacheRead
+      ? (entry.subagents?.total ?? 0)
+      : (entry.subagentNew ?? 0);
+    const helped = sub > 0 || Boolean(entry.subagentParts);
     const resent = entry.recached != null && entry.recached > 0;
     if (!helped && !resent) return null;
     const center = index * slot + slot / 2;
@@ -207,7 +192,11 @@ export function TurnBarsChart({
           height={total}
           role="img"
           aria-label={
-            measure === "cost" ? t("Cost per turn") : t("New tokens per turn")
+            measure === "cost"
+              ? t("Cost per turn")
+              : includeCacheRead
+                ? t("Tokens per turn")
+                : t("New tokens per turn")
           }
           style={{
             display: "block",

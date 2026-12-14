@@ -22,18 +22,28 @@ import { useFormat, useT } from "@agent-hud/ui/format-context";
 function ChartLegend({
   entries,
   measure,
+  includeCacheRead,
   theme,
 }: {
   entries: Entry[];
   measure: Measure;
+  includeCacheRead: boolean;
   theme: Theme;
 }) {
   const t = useT();
   const { language } = useFormat();
-  const kinds = (
-    ["cacheWrite", "input", "reasoning", "output"] as const
-  ).filter((kind) => entries.some((entry) => (entry.kinds?.[kind] ?? 0) > 0));
-  const helped = entries.some((entry) => (entry.subagentNew ?? 0) > 0);
+  const order = includeCacheRead
+    ? (["cacheRead", "cacheWrite", "input", "reasoning", "output"] as const)
+    : (["cacheWrite", "input", "reasoning", "output"] as const);
+  const kinds = order.filter((kind) =>
+    entries.some((entry) => (entry.kinds?.[kind] ?? 0) > 0),
+  );
+  const helped = entries.some(
+    (entry) =>
+      (includeCacheRead
+        ? (entry.subagents?.total ?? 0)
+        : (entry.subagentNew ?? 0)) > 0,
+  );
   const resent = entries.some((entry) => entry.recached != null);
   const compacted = entries.some((entry) => entry.compacted);
   return (
@@ -100,6 +110,7 @@ export function TurnChartCard({
   byPrompt,
   measure,
   onMeasure,
+  includeCacheRead = false,
   selectedEntry,
   onEntry,
   theme,
@@ -108,6 +119,7 @@ export function TurnChartCard({
   byPrompt: boolean;
   measure: Measure;
   onMeasure: (measure: Measure) => void;
+  includeCacheRead?: boolean;
   selectedEntry: string | null;
   onEntry: (id: string | null) => void;
   theme: Theme;
@@ -129,7 +141,9 @@ export function TurnChartCard({
             ? t("Tokens over time")
             : shown === "cost"
               ? t("Cost per turn")
-              : t("New tokens per turn")
+              : includeCacheRead
+                ? t("Tokens per turn")
+                : t("New tokens per turn")
         }
         right={
           priced ? (
@@ -187,7 +201,12 @@ export function TurnChartCard({
           gap: "4px 12px",
         }}
       >
-        <ChartLegend entries={entries} measure={shown} theme={theme} />
+        <ChartLegend
+          entries={entries}
+          measure={shown}
+          includeCacheRead={includeCacheRead}
+          theme={theme}
+        />
         {entries.length > 0 && (
           <span
             style={{
@@ -204,11 +223,18 @@ export function TurnChartCard({
         <TurnBarsChart
           entries={entries}
           measure={shown}
+          includeCacheRead={includeCacheRead}
           selected={selectedEntry}
           onSelect={(entry) =>
             onEntry(selectedEntry === entry.id ? null : entry.id)
           }
-          hover={(entry) => <TurnHover entry={entry} theme={theme} />}
+          hover={(entry) => (
+            <TurnHover
+              entry={entry}
+              includeCacheRead={includeCacheRead}
+              theme={theme}
+            />
+          )}
           theme={theme}
         />
       ) : (

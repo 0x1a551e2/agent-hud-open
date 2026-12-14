@@ -1,4 +1,9 @@
-import { useMemo, useState } from "react";
+import {
+  useMemo,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { vendorKey } from "@agent-hud/hud/model";
 import type {
   NativeMethod,
@@ -50,6 +55,8 @@ interface StatisticsProps {
     method: NativeMethod,
     params?: Record<string, unknown>,
   ) => Promise<unknown>;
+  selectedKinds?: StatisticsTokenKind[];
+  setKinds?: Dispatch<SetStateAction<StatisticsTokenKind[]>>;
   onSelectSession?: (session: Session) => void;
 }
 
@@ -63,11 +70,16 @@ export default function Statistics({
   light,
   action,
   active = true,
+  selectedKinds: sharedKinds,
+  setKinds: setSharedKinds,
 }: StatisticsProps) {
   const [range, setRange] = useSavedRange();
   const [providers, setProviders] = useState<string[] | null>(null);
   const [models, setModels] = useState<string[] | null>(null);
-  const [selectedKinds, setKinds] = useState<StatisticsTokenKind[]>(freshKinds);
+  const [localKinds, setLocalKinds] =
+    useState<StatisticsTokenKind[]>(freshKinds);
+  const selectedKinds = sharedKinds ?? localKinds;
+  const setKinds = setSharedKinds ?? setLocalKinds;
   const [hiddenAgentCards, setHiddenAgentCards] = useState<string[]>(
     () => (readJSON(storageKeys.hiddenAgentCards) as string[] | null) ?? [],
   );

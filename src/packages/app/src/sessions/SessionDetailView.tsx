@@ -36,6 +36,7 @@ export function InlineDetail({
   onEntry,
   onSession,
   pickedSession = null,
+  includeCacheRead = false,
   turnBeside = false,
   reveal,
   loadMessages,
@@ -52,6 +53,7 @@ export function InlineDetail({
   onSession: (id: string) => void;
   /** The sub-agent open in the column beside. */
   pickedSession?: string | null;
+  includeCacheRead?: boolean;
   turnBeside?: boolean;
   reveal: () => void;
   loadMessages: () => void;
@@ -121,6 +123,7 @@ export function InlineDetail({
             byPrompt={byPrompt}
             measure={measure}
             onMeasure={setMeasure}
+            includeCacheRead={includeCacheRead}
             selectedEntry={selectedEntry}
             onEntry={onEntry}
             theme={theme}

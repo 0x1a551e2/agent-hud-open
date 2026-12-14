@@ -32,6 +32,7 @@ interface SessionStatisticsProps {
     method: NativeMethod,
     params?: Record<string, unknown>,
   ) => Promise<unknown>;
+  includeCacheRead?: boolean;
   initialSessionId?: string | null;
   onClearSelection?: () => void;
 }
@@ -44,6 +45,7 @@ export default function SessionStatistics({
   light,
   action,
   active = true,
+  includeCacheRead = false,
   initialSessionId = null,
   onClearSelection,
 }: SessionStatisticsProps) {
@@ -220,6 +222,7 @@ export default function SessionStatistics({
         onEntry={(id) => setPick(id ? { kind: "turn", id } : null)}
         onSession={(id) => setPick({ kind: "session", id })}
         pickedSession={pick?.kind === "session" ? pick.id : null}
+        includeCacheRead={includeCacheRead}
         turnBeside
       />
     </>
@@ -237,6 +240,7 @@ export default function SessionStatistics({
         theme={theme}
         active={active}
         action={action}
+        includeCacheRead={includeCacheRead}
         onClose={() => setPick(null)}
         onShift={(id) => show(pick.id, { kind: "session", id })}
       />

@@ -35,6 +35,7 @@ export function SessionAside({
   theme,
   active,
   action,
+  includeCacheRead = false,
   onClose,
   onShift,
 }: {
@@ -47,6 +48,7 @@ export function SessionAside({
   theme: Theme;
   active: boolean;
   action: Action;
+  includeCacheRead?: boolean;
   onClose: () => void;
   /** A sub-agent of the picked one: the picked one moves to the session's
    * column and its sub-agent opens beside it. */
@@ -82,6 +84,7 @@ export function SessionAside({
           theme={theme}
           active={active}
           action={action}
+          includeCacheRead={includeCacheRead}
           onShift={onShift}
         />
       )}
@@ -125,6 +128,7 @@ function PickedSession({
   theme,
   active,
   action,
+  includeCacheRead,
   onShift,
 }: {
   id: string;
@@ -133,6 +137,7 @@ function PickedSession({
   theme: Theme;
   active: boolean;
   action: Action;
+  includeCacheRead: boolean;
   onShift: (id: string) => void;
 }) {
   const [entry, setEntry] = useState<string | null>(null);
@@ -150,6 +155,7 @@ function PickedSession({
       selectedEntry={entry}
       onEntry={setEntry}
       onSession={onShift}
+      includeCacheRead={includeCacheRead}
     />
   );
 }

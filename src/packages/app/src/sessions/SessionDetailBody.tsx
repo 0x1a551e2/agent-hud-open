@@ -25,6 +25,7 @@ export function SessionDetailBody({
   onEntry,
   onSession,
   pickedSession = null,
+  includeCacheRead = false,
   turnBeside = false,
 }: {
   session: Session | undefined;
@@ -37,6 +38,7 @@ export function SessionDetailBody({
   onEntry: (id: string | null) => void;
   onSession: (id: string) => void;
   pickedSession?: string | null;
+  includeCacheRead?: boolean;
   turnBeside?: boolean;
 }) {
   const t = useT();
@@ -54,6 +56,7 @@ export function SessionDetailBody({
           onEntry={onEntry}
           onSession={onSession}
           pickedSession={pickedSession}
+          includeCacheRead={includeCacheRead}
           turnBeside={turnBeside}
           loadMessages={() => void state.loadMessages()}
           loadingMessages={state.loadingMessages}

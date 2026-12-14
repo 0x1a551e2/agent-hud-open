@@ -53,10 +53,12 @@ export const newKindOrder = [
   "output",
 ] as const;
 export type NewKind = (typeof newKindOrder)[number];
+export const allKindOrder = ["cacheRead", ...newKindOrder] as const;
+export type BarKind = (typeof allKindOrder)[number];
 
 /** One part of a stacked bar: a kind, the session's own or its sub-agents' (drawn faded). */
 export interface BarPart {
-  kind: NewKind;
+  kind: BarKind;
   value: number;
   subagent: boolean;
 }
@@ -69,19 +71,19 @@ export interface StackedBar {
 }
 
 type KindLists = Partial<Record<NewKind, number[]>> | null;
-type Kinds =
-  Partial<Record<NewKind | "cacheRead" | "total", number>> | null | undefined;
+type Kinds = Partial<Record<BarKind | "total", number>> | null | undefined;
 
-function stack(
-  own: (kind: NewKind) => number,
-  helped: (kind: NewKind) => number,
+function stack<K extends BarKind>(
+  order: readonly K[],
+  own: (kind: K) => number,
+  helped: (kind: K) => number,
 ): BarPart[] {
   const parts: BarPart[] = [];
-  for (const kind of newKindOrder) {
+  for (const kind of order) {
     const value = own(kind);
     if (value > 0) parts.push({ kind, value, subagent: false });
   }
-  for (const kind of newKindOrder) {
+  for (const kind of order) {
     const value = helped(kind);
     if (value > 0) parts.push({ kind, value, subagent: true });
   }
@@ -98,6 +100,7 @@ export function stackTurnBars(bars: {
   const compacted = new Set(bars.compacted);
   return Array.from({ length: bars.count }, (_, index) => {
     const parts = stack(
+      newKindOrder,
       (kind) => bars.own?.[kind]?.[index] ?? 0,
       (kind) => bars.subagents?.[kind]?.[index] ?? 0,
     );
@@ -109,13 +112,81 @@ export function stackTurnBars(bars: {
   });
 }
 
+/** What the session page's turn chart measures: tokens or list price. */
+export type TurnMeasure = "tokens" | "cost";
+
+export interface TurnEntryLike {
+  input: number;
+  output: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  reasoning?: number;
+  newTokens?: number;
+  total?: number;
+  listCost?: number | null;
+  compacted?: boolean;
+  kinds?: { cacheRead?: number; total?: number };
+  own?: Kinds;
+  subagents?: Kinds;
+}
+
+/** A turn's token count: new tokens alone, or all five kinds including cache reads. */
+export function turnTokens(
+  entry: TurnEntryLike,
+  includeCacheRead = false,
+): number {
+  const added = entry.newTokens ?? entry.input + entry.output;
+  if (!includeCacheRead) return added;
+  return (
+    entry.total ??
+    entry.kinds?.total ??
+    added + (entry.cacheRead ?? entry.kinds?.cacheRead ?? 0)
+  );
+}
+
+/** A turn's value in the chart's measure: tokens (with or without cache reads) or list price. */
+export function turnValue(
+  entry: TurnEntryLike,
+  measure: TurnMeasure,
+  includeCacheRead = false,
+): number {
+  return measure === "cost"
+    ? (entry.listCost ?? 0)
+    : turnTokens(entry, includeCacheRead);
+}
+
+/** A turn as a stacked bar: Core's own part and its sub-agents'. */
+export function turnBar(
+  entry: TurnEntryLike,
+  includeCacheRead = false,
+): StackedBar {
+  const own = entry.own ?? {
+    input: entry.input,
+    output: entry.output,
+    cacheRead: entry.cacheRead,
+    cacheWrite: entry.cacheWrite,
+    reasoning: entry.reasoning,
+  };
+  return stackTurn(
+    own,
+    entry.subagents,
+    Boolean(entry.compacted),
+    includeCacheRead,
+  );
+}
+
 /** One turn of the session page as a bar to stack: Core's own kinds, then its sub-agents'. */
 export function stackTurn(
   own: Kinds,
   subagents: Kinds,
   compacted = false,
+  includeCacheRead = false,
 ): StackedBar {
+  const order: readonly BarKind[] = includeCacheRead
+    ? allKindOrder
+    : newKindOrder;
   const parts = stack(
+    order,
     (kind) => own?.[kind] ?? 0,
     (kind) => subagents?.[kind] ?? 0,
   );

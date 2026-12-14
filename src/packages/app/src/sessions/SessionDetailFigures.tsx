@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { ChevronDown } from "lucide-react";
 import { Card } from "@agent-hud/ui/components/card";
 import type { Session, SessionDetail } from "@agent-hud/protocol";
 import { Tween } from "../statistics/motion";
@@ -13,10 +15,12 @@ import {
   clipped,
   compact,
   numeric,
+  plain,
   sessionMoney,
   type Theme,
   unpricedHelp,
 } from "./SessionTheme";
+import { TokenBreakdownDrawer } from "./TokenBreakdownDrawer";
 import { useFormat, useT } from "@agent-hud/ui/format-context";
 
 /** The session's figures in a row: each counts up when first drawn and moves to new values, written as it is at rest. */
@@ -31,6 +35,7 @@ export function DetailFigures({
 }) {
   const t = useT();
   const { language } = useFormat();
+  const [showTokens, setShowTokens] = useState(false);
   const context =
     detail?.contextTokens ?? detail?.turns.at(-1)?.context ?? null;
   // Every share reads as a percent, so one from the list carries on into Core's.
@@ -207,44 +212,107 @@ export function DetailFigures({
     },
   ];
   return (
-    <Card
-      style={{
-        ...card(theme, "10px 8px"),
-        display: "grid",
-        gridTemplateColumns: `repeat(${items.length},minmax(0,1fr))`,
-        gap: 0,
-      }}
-    >
-      {items.map((item, index) => (
-        <div
-          key={item.title}
-          title={item.help}
-          style={{
-            padding: "0 7px",
-            minWidth: 0,
-            textAlign: "center",
-            borderLeft: index > 0 ? `1px solid ${theme.divider}` : 0,
-          }}
-        >
-          <div style={{ fontSize: 11, color: theme.secondary, ...clipped }}>
-            {item.title}
-          </div>
-          <div
-            style={{
-              fontSize: 17,
-              fontWeight: 600,
-              margin: "4px 0",
-              color: "warn" in item && item.warn ? theme.warning : undefined,
-              ...numeric,
-            }}
-          >
-            {item.value}
-          </div>
-          <div style={{ fontSize: 11, color: theme.secondary, ...clipped }}>
-            {item.note}
-          </div>
-        </div>
-      ))}
+    <Card style={{ ...card(theme, "10px 8px"), display: "grid", gap: 0 }}>
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: `repeat(${items.length},minmax(0,1fr))`,
+          gap: 0,
+        }}
+      >
+        {items.map((item, index) => {
+          const expandable = index === 0 && totals != null;
+          const body = (
+            <>
+              <div
+                style={{
+                  fontSize: 11,
+                  color: theme.secondary,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 3,
+                  maxWidth: "100%",
+                }}
+              >
+                <span style={clipped}>{item.title}</span>
+                {expandable && (
+                  <ChevronDown
+                    size={10}
+                    style={{
+                      flexShrink: 0,
+                      opacity: 0.75,
+                      transform: showTokens ? "rotate(180deg)" : "rotate(0deg)",
+                      transition: "transform 160ms ease",
+                    }}
+                  />
+                )}
+              </div>
+              <div
+                style={{
+                  fontSize: 17,
+                  fontWeight: 600,
+                  margin: "4px 0",
+                  color:
+                    "warn" in item && item.warn ? theme.warning : undefined,
+                  ...numeric,
+                }}
+              >
+                {item.value}
+              </div>
+              <div style={{ fontSize: 11, color: theme.secondary, ...clipped }}>
+                {item.note}
+              </div>
+            </>
+          );
+          if (expandable) {
+            return (
+              <button
+                key={item.title}
+                type="button"
+                title={item.help}
+                aria-expanded={showTokens}
+                onClick={() => setShowTokens((open) => !open)}
+                style={{
+                  ...plain,
+                  padding: "4px 7px",
+                  margin: "-4px 0",
+                  minWidth: 0,
+                  textAlign: "center",
+                  borderRadius: 6,
+                  background: showTokens ? theme.pick : "transparent",
+                  transition: "background-color 160ms ease",
+                }}
+              >
+                {body}
+              </button>
+            );
+          }
+          return (
+            <div
+              key={item.title}
+              title={item.help}
+              style={{
+                padding: "0 7px",
+                minWidth: 0,
+                textAlign: "center",
+                borderLeft: index > 0 ? `1px solid ${theme.divider}` : 0,
+              }}
+            >
+              {body}
+            </div>
+          );
+        })}
+      </div>
+      {showTokens && totals && (
+        <TokenBreakdownDrawer
+          totals={totals}
+          own={detail?.own ?? null}
+          subagents={detail?.subagents ?? null}
+          reviews={detail?.reviews ?? null}
+          theme={theme}
+        />
+      )}
     </Card>
   );
 }

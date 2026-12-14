@@ -1,3 +1,4 @@
+import { turnTokens } from "../lib/session-charts";
 import { presentKinds } from "../lib/sessions";
 import {
   card,
@@ -53,7 +54,15 @@ export function turnNotes(entry: Entry, language: Language): string[] {
 }
 
 /** What one turn holds, beside the bar the pointer is on. */
-export function TurnHover({ entry, theme }: { entry: Entry; theme: Theme }) {
+export function TurnHover({
+  entry,
+  includeCacheRead = false,
+  theme,
+}: {
+  entry: Entry;
+  includeCacheRead?: boolean;
+  theme: Theme;
+}) {
   const t = useT();
   const { language } = useFormat();
   return (
@@ -85,9 +94,9 @@ export function TurnHover({ entry, theme }: { entry: Entry; theme: Theme }) {
         )}
       </div>
       <strong style={{ fontSize: 13, ...numeric }}>
-        {compact(entry.newTokens ?? entry.input + entry.output)}{" "}
+        {compact(turnTokens(entry, includeCacheRead))}{" "}
         <span style={{ fontWeight: 400, color: theme.secondary, fontSize: 11 }}>
-          {t("new tokens")}
+          {includeCacheRead ? t("tokens") : t("new tokens")}
         </span>
       </strong>
       {presentKinds(entry.kinds).map(({ kind, value }) => (
