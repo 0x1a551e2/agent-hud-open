@@ -126,7 +126,8 @@ impl OpenRouterIndex {
     /// Looks up `model` in the fetched OpenRouter price list: exact/normalized/loose
     /// match first, then stripping effort/tier/thinking suffixes (such as
     /// `gemini-4-hydrogen-tiered-high` or `claude-opus-4-6-thinking`), then an
-    /// unambiguous `-preview` listing.
+    /// unambiguous `-preview` listing, and finally an unversioned Gemini codename
+    /// (such as `gemini-4-helium` -> `google/gemini-helium`).
     pub(super) fn rates(&self, model: &str) -> Option<[i128; 4]> {
         if self.raw.is_empty() {
             return None;
@@ -145,22 +146,54 @@ impl OpenRouterIndex {
         if let Some(rates) = base.and_then(|base| self.lookup_normalized(base)) {
             return Some(rates);
         }
-        let preview = format!("{}-preview", base.unwrap_or(&normalized));
-        self.lookup_normalized(&preview)
+        let stem = base.unwrap_or(&normalized);
+        if let Some(rates) = self.lookup_normalized(&format!("{stem}-preview")) {
+            return Some(rates);
+        }
+        let Some(name) = unversioned_gemini(stem) else {
+            return None;
+        };
+        if let Some(rates) = self.lookup_normalized(&name) {
+            return Some(rates);
+        }
+        self.lookup_normalized(&format!("{name}-preview"))
     }
 }
 
-const VARIANT_SUFFIXES: [&str; 9] = [
+const VARIANT_SUFFIXES: [&str; 13] = [
+    "-tiered-minimal",
     "-tiered-xhigh",
     "-tiered-high",
     "-tiered-medium",
     "-tiered-low",
+    "-tiered-max",
     "-thinking",
+    "-minimal",
     "-xhigh",
     "-high",
     "-medium",
     "-low",
+    "-max",
 ];
+
+fn unversioned_gemini(name: &str) -> Option<String> {
+    let (version, tail) = name.strip_prefix("gemini-")?.split_once('-')?;
+    let bytes = version.as_bytes();
+    let numeric = !bytes.is_empty()
+        && bytes.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+        && bytes.iter().any(u8::is_ascii_digit);
+    if !numeric || tail.is_empty() {
+        return None;
+    }
+    let head = tail.split('-').next()?;
+    if matches!(
+        head,
+        "pro" | "flash" | "ultra" | "nano" | "lite" | "exp" | "thinking"
+    ) {
+        return None;
+    }
+    Some(format!("gemini-{tail}"))
+}
 
 /// Replaces the relays' prices, by route (the relay's host); true when they
 /// changed.

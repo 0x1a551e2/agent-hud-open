@@ -433,8 +433,20 @@ fn openrouter_prices_fill_models_missing_from_catalog() {
         [1_500_000, 7_500_000, 75_000, 1_500_000],
     );
     fetched.insert(
+        "google/gemini-helium".into(),
+        [1_500_000, 7_500_000, 75_000, 1_500_000],
+    );
+    fetched.insert(
+        "google/gemini-flash".into(),
+        [100_000, 200_000, 10_000, 100_000],
+    );
+    fetched.insert(
         "anthropic/claude-opus-4.6".into(),
         [5_000_000, 25_000_000, 500_000, 6_250_000],
+    );
+    fetched.insert(
+        "anthropic/claude-opus-5.6".into(),
+        [4_000_000, 20_000_000, 200_000, 5_000_000],
     );
     fetched.insert("vendor-a/shared-model".into(), [1_000, 2_000, 500, 1_000]);
     fetched.insert("vendor-b/shared-model".into(), [3_000, 4_000, 500, 3_000]);
@@ -457,9 +469,27 @@ fn openrouter_prices_fill_models_missing_from_catalog() {
         Some(9_075_000_000_000)
     );
     assert_eq!(
+        cost("antigravity", "gemini-4-helium", &tokens),
+        Some(9_075_000_000_000)
+    );
+    assert_eq!(
+        cost("antigravity", "gemini-4-helium-high", &tokens),
+        Some(9_075_000_000_000)
+    );
+    assert_eq!(
+        cost("antigravity", "gemini-4-helium-tiered-minimal", &tokens),
+        Some(9_075_000_000_000)
+    );
+    assert_eq!(
         cost("antigravity", "claude-opus-4-6-thinking", &tokens),
         Some(30_500_000_000_000)
     );
+    assert_eq!(
+        cost("antigravity", "claude-opus-5-6-max", &tokens),
+        Some(24_200_000_000_000)
+    );
+    // Generic Gemini tier names must never drop their generation prefix.
+    assert_eq!(cost("antigravity", "gemini-9-flash", &tokens), None);
     // Conflicting loose matches stay unpriced, and gateways without a list stay unpriced.
     assert_eq!(cost("antigravity", "shared-model", &tokens), None);
     assert_eq!(
