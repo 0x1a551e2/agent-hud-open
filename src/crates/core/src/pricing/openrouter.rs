@@ -154,35 +154,13 @@ const VARIANT_SUFFIXES: [&str; 13] = [
 const CLAUDE_FAMILIES: [&str; 5] = ["opus", "sonnet", "haiku", "fable", "mythos"];
 
 const GEMINI_TIERS: &[&str] = &[
-    "pro",
-    "flash",
-    "ultra",
-    "nano",
-    "lite",
-    "exp",
-    "thinking",
-    "omni",
-    "image",
-    "live",
-    "default",
+    "pro", "flash", "ultra", "nano", "lite", "exp", "thinking", "omni", "image", "live", "default",
     "latest",
 ];
 
 const GPT_TIERS: &[&str] = &[
-    "pro",
-    "mini",
-    "nano",
-    "chat",
-    "codex",
-    "image",
-    "turbo",
-    "preview",
-    "audio",
-    "realtime",
-    "search",
-    "oss",
-    "default",
-    "latest",
+    "pro", "mini", "nano", "chat", "codex", "image", "turbo", "preview", "audio", "realtime",
+    "search", "oss", "default", "latest",
 ];
 
 fn is_digits(part: &str) -> bool {
@@ -192,10 +170,9 @@ fn is_digits(part: &str) -> bool {
 fn unversioned_codename(loose: &str) -> Option<String> {
     let (prefix, rest, blocked) = if let Some(rest) = loose.strip_prefix("gemini-") {
         ("gemini-", rest, GEMINI_TIERS)
-    } else if let Some(rest) = loose.strip_prefix("gpt-") {
-        ("gpt-", rest, GPT_TIERS)
     } else {
-        return None;
+        let rest = loose.strip_prefix("gpt-")?;
+        ("gpt-", rest, GPT_TIERS)
     };
     let parts: Vec<&str> = rest.split('-').collect();
     let version_len = parts.iter().position(|part| !is_digits(part))?;
