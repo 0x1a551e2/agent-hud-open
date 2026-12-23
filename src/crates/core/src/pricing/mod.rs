@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 mod cost;
+mod openrouter;
 mod overrides;
 mod quote;
 mod regions;
@@ -206,7 +207,7 @@ struct Catalog {
 #[derive(Default)]
 struct Overrides {
     routes: HashMap<String, RoutePrices>,
-    openrouter: overrides::OpenRouterIndex,
+    openrouter: openrouter::OpenRouterIndex,
     user: UserPrices,
 }
 

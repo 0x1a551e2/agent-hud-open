@@ -441,6 +441,18 @@ fn openrouter_prices_fill_models_missing_from_catalog() {
         [100_000, 200_000, 10_000, 100_000],
     );
     fetched.insert(
+        "openai/gpt-mini".into(),
+        [1_000_000, 2_000_000, 100_000, 1_000_000],
+    );
+    fetched.insert(
+        "openai/gpt-5.6-sol".into(),
+        [1_500_000, 7_500_000, 75_000, 1_500_000],
+    );
+    fetched.insert(
+        "openai/gpt-6-sol".into(),
+        [2_000_000, 10_000_000, 200_000, 2_500_000],
+    );
+    fetched.insert(
         "anthropic/claude-opus-4.6".into(),
         [5_000_000, 25_000_000, 500_000, 6_250_000],
     );
@@ -465,7 +477,15 @@ fn openrouter_prices_fill_models_missing_from_catalog() {
         Some(18_150_000_000_000)
     );
     assert_eq!(
+        cost("antigravity", "gemini-neon", &tokens),
+        Some(18_150_000_000_000)
+    );
+    assert_eq!(
         cost("antigravity", "gemini-4-hydrogen-tiered-high", &tokens),
+        Some(9_075_000_000_000)
+    );
+    assert_eq!(
+        cost("antigravity", "gemini-4-hydrogen-thinking-high", &tokens),
         Some(9_075_000_000_000)
     );
     assert_eq!(
@@ -488,8 +508,14 @@ fn openrouter_prices_fill_models_missing_from_catalog() {
         cost("antigravity", "claude-opus-5-6-max", &tokens),
         Some(24_200_000_000_000)
     );
-    // Generic Gemini tier names must never drop their generation prefix.
+    assert_eq!(
+        cost("antigravity", "claude-5-6-opus", &tokens),
+        Some(24_200_000_000_000)
+    );
+    // Generic tier names and multi-generation conflicts stay unpriced.
     assert_eq!(cost("antigravity", "gemini-9-flash", &tokens), None);
+    assert_eq!(cost("codex", "gpt-9-mini", &tokens), None);
+    assert_eq!(cost("codex", "gpt-sol", &tokens), None);
     // Conflicting loose matches stay unpriced, and gateways without a list stay unpriced.
     assert_eq!(cost("antigravity", "shared-model", &tokens), None);
     assert_eq!(

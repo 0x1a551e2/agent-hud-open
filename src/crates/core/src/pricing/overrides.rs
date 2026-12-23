@@ -80,121 +80,6 @@ fn write_overrides<R>(write: impl FnOnce(&mut Overrides) -> R) -> R {
     TEST_STATE.with(|state| write(&mut state.borrow_mut()))
 }
 
-/// Pre-indexed OpenRouter fallback price table so hot-path lookups stay O(1)
-/// instead of scanning hundreds of catalog entries per usage bucket.
-#[derive(Default)]
-pub(super) struct OpenRouterIndex {
-    raw: Arc<HashMap<String, [i128; 4]>>,
-    normalized: HashMap<String, [i128; 4]>,
-    loose: HashMap<String, Option<[i128; 4]>>,
-}
-
-impl OpenRouterIndex {
-    fn new(raw: Arc<HashMap<String, [i128; 4]>>) -> Self {
-        let mut normalized = HashMap::with_capacity(raw.len());
-        let mut loose: HashMap<String, Option<[i128; 4]>> = HashMap::with_capacity(raw.len());
-        for (listed, &rates) in raw.iter() {
-            let Some(norm) = normalized_model_name(listed) else {
-                continue;
-            };
-            let loose_key = loose_model_name(&norm);
-            normalized.entry(norm).or_insert(rates);
-            loose
-                .entry(loose_key)
-                .and_modify(|slot| {
-                    if *slot != Some(rates) {
-                        *slot = None;
-                    }
-                })
-                .or_insert(Some(rates));
-        }
-        Self {
-            raw,
-            normalized,
-            loose,
-        }
-    }
-
-    fn lookup_normalized(&self, norm: &str) -> Option<[i128; 4]> {
-        if let Some(&rates) = self.normalized.get(norm) {
-            return Some(rates);
-        }
-        let loose = loose_model_name(norm);
-        self.loose.get(&loose).copied().flatten()
-    }
-
-    /// Looks up `model` in the fetched OpenRouter price list: exact/normalized/loose
-    /// match first, then stripping effort/tier/thinking suffixes (such as
-    /// `gemini-4-hydrogen-tiered-high` or `claude-opus-4-6-thinking`), then an
-    /// unambiguous `-preview` listing, and finally an unversioned Gemini codename
-    /// (such as `gemini-4-helium` -> `google/gemini-helium`).
-    pub(super) fn rates(&self, model: &str) -> Option<[i128; 4]> {
-        if self.raw.is_empty() {
-            return None;
-        }
-        if let Some(&rates) = self.raw.get(model) {
-            return Some(rates);
-        }
-        let normalized = normalized_model_name(model)?;
-        if let Some(rates) = self.lookup_normalized(&normalized) {
-            return Some(rates);
-        }
-        let base = VARIANT_SUFFIXES
-            .iter()
-            .find_map(|suffix| normalized.strip_suffix(suffix))
-            .filter(|base| !base.is_empty());
-        if let Some(rates) = base.and_then(|base| self.lookup_normalized(base)) {
-            return Some(rates);
-        }
-        let stem = base.unwrap_or(&normalized);
-        if let Some(rates) = self.lookup_normalized(&format!("{stem}-preview")) {
-            return Some(rates);
-        }
-        let Some(name) = unversioned_gemini(stem) else {
-            return None;
-        };
-        if let Some(rates) = self.lookup_normalized(&name) {
-            return Some(rates);
-        }
-        self.lookup_normalized(&format!("{name}-preview"))
-    }
-}
-
-const VARIANT_SUFFIXES: [&str; 13] = [
-    "-tiered-minimal",
-    "-tiered-xhigh",
-    "-tiered-high",
-    "-tiered-medium",
-    "-tiered-low",
-    "-tiered-max",
-    "-thinking",
-    "-minimal",
-    "-xhigh",
-    "-high",
-    "-medium",
-    "-low",
-    "-max",
-];
-
-fn unversioned_gemini(name: &str) -> Option<String> {
-    let (version, tail) = name.strip_prefix("gemini-")?.split_once('-')?;
-    let bytes = version.as_bytes();
-    let numeric = !bytes.is_empty()
-        && bytes.iter().all(|b| b.is_ascii_digit() || *b == b'.')
-        && bytes.iter().any(u8::is_ascii_digit);
-    if !numeric || tail.is_empty() {
-        return None;
-    }
-    let head = tail.split('-').next()?;
-    if matches!(
-        head,
-        "pro" | "flash" | "ultra" | "nano" | "lite" | "exp" | "thinking"
-    ) {
-        return None;
-    }
-    Some(format!("gemini-{tail}"))
-}
-
 /// Replaces the relays' prices, by route (the relay's host); true when they
 /// changed.
 pub(crate) fn set_route_prices(prices: HashMap<String, RoutePrices>) -> bool {
@@ -209,10 +94,10 @@ pub(crate) fn set_route_prices(prices: HashMap<String, RoutePrices>) -> bool {
 /// input, output, cache read, cache write); true when they changed.
 pub(crate) fn set_openrouter_prices(prices: Arc<HashMap<String, [i128; 4]>>) -> bool {
     write_overrides(|held| {
-        if Arc::ptr_eq(&held.openrouter.raw, &prices) || *held.openrouter.raw == *prices {
+        if held.openrouter.same_raw(&prices) {
             return false;
         }
-        held.openrouter = OpenRouterIndex::new(prices);
+        held.openrouter = super::openrouter::OpenRouterIndex::new(prices);
         true
     })
 }
@@ -247,7 +132,7 @@ pub(super) fn listed_rates<'a, T: PartialEq>(
 }
 
 /// A normalized model name without a `vendor/` prefix, dots read as dashes.
-fn loose_model_name(name: &str) -> String {
+pub(super) fn loose_model_name(name: &str) -> String {
     name.rsplit('/').next().unwrap_or(name).replace('.', "-")
 }
 
